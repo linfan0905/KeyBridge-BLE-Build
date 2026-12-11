@@ -1,0 +1,9 @@
+build/
+output/
+*.key
+*.pem
+*.p12
+*.log
+.keybridge-ble-pair.json
+trusted-mac.json
+.DS_Store
