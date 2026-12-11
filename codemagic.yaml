@@ -1,0 +1,107 @@
+workflows:
+  keybridge-alpha53:
+    name: KeyBridge Socket BLE Alpha 5.3
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: latest
+    scripts:
+      - name: Compile test and package KeyBridge
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          xcodebuild -version
+          uname -m
+          cd KeyBridge_Socket_5.0
+          mkdir -p build/pkg/Applications/KeyBridgeSocket.app build/pkg/DEBIAN "$CM_BUILD_DIR/output"
+          APP="$PWD/build/pkg/Applications/KeyBridgeSocket.app"
+          xcrun --sdk iphoneos swiftc -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Wire.swift ../KeyBridge_BLE_3.0/Sources/Common.swift IPadRelay.swift IPadApp.swift -o "$APP/KeyBridgeSocket"
+          cp Info.plist "$APP/Info.plist"
+          codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --verbose=2 "$APP"
+          xcrun lipo "$APP/KeyBridgeSocket" -verify_arch arm64
+          # Verify compact/legacy authenticated frames and fragmentation.
+          xcrun --sdk macosx swiftc -swift-version 5 -O ../KeyBridge_BLE_3.0/Sources/Common.swift ../KeyBridge_BLE_3.0/Sources/CodecTest.swift -o build/CodecTest
+          build/CodecTest
+          if command -v luac >/dev/null; then luac -p KeyBridge_VM_Socket5.lua; fi
+          # Test the same listener on the native runner before packaging.
+          xcrun --sdk macosx swiftc -swift-version 5 -O Wire.swift GuestProxy.swift -o build/ProxyNativeTest
+          build/ProxyNativeTest --test-listener > build/listener.log 2>&1 &
+          TEST_PID=$!
+          trap 'kill "$TEST_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            if lsof -nP -a -p "$TEST_PID" -iTCP:18767 -sTCP:LISTEN > build/listener.bind 2>/dev/null; then break; fi
+            if ! kill -0 "$TEST_PID" 2>/dev/null; then cat build/listener.log; exit 1; fi
+            sleep 0.5
+          done
+          cat build/listener.log build/listener.bind
+          grep -F '127.0.0.1:18767 (LISTEN)' build/listener.bind
+          grep -F 'VM 本地代理就绪' build/listener.log
+          kill "$TEST_PID"
+          wait "$TEST_PID" || true
+          trap - EXIT
+          xcrun --sdk macosx swiftc -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Wire.swift GuestProxy.swift -o "$CM_BUILD_DIR/output/KeyBridgeSocketProxy"
+          codesign --force --sign - --timestamp=none "$CM_BUILD_DIR/output/KeyBridgeSocketProxy"
+          codesign --verify "$CM_BUILD_DIR/output/KeyBridgeSocketProxy"
+          xcrun lipo "$CM_BUILD_DIR/output/KeyBridgeSocketProxy" -verify_arch arm64
+          cat > build/pkg/DEBIAN/control <<'CONTROL'
+          Package: local.keybridge.socket.ble
+          Name: KeyBridge Socket BLE
+          Version: 5.0~alpha4
+          Architecture: iphoneos-arm
+          Description: Encrypted VM socket to custom BLE relay, no shared files.
+          Maintainer: KeyBridge local
+          Section: Utilities
+          CONTROL
+          cat > build/pkg/DEBIAN/postinst <<'POST'
+          #!/bin/sh
+          if command -v uicache >/dev/null; then uicache -p /Applications/KeyBridgeSocket.app || true; fi
+          exit 0
+          POST
+          cat > build/pkg/DEBIAN/postrm <<'POST'
+          #!/bin/sh
+          if command -v uicache >/dev/null; then uicache -u /Applications/KeyBridgeSocket.app || true; fi
+          exit 0
+          POST
+          chmod 755 build/pkg/DEBIAN/postinst build/pkg/DEBIAN/postrm
+          python3 - <<'PY'
+          from pathlib import Path
+          import tarfile, subprocess, os
+          root=Path('build/pkg').resolve()
+          work=Path('build/deb').resolve()
+          work.mkdir(parents=True,exist_ok=True)
+          out=Path(os.environ['CM_BUILD_DIR'])/'output'/'KeyBridgeSocket-iPad-rootful.deb'
+          (work/'debian-binary').write_bytes(b'2.0\n')
+          for archive,base,files in [('control.tar.gz',root/'DEBIAN',sorted((root/'DEBIAN').iterdir())),('data.tar.gz',root,sorted((root/'Applications').rglob('*')))]:
+              with tarfile.open(work/archive,'w:gz',format=tarfile.USTAR_FORMAT) as t:
+                  for f in files:
+                      info=t.gettarinfo(str(f),arcname='./'+str(f.relative_to(base)))
+                      info.uid=info.gid=0;info.uname=info.gname='root'
+                      if f.is_file():
+                          with f.open('rb') as stream:t.addfile(info,stream)
+                      else:t.addfile(info)
+              with tarfile.open(work/archive,'r:gz') as t:
+                  assert all(m.type in (tarfile.REGTYPE,tarfile.DIRTYPE) and not m.pax_headers for m in t.getmembers())
+          subprocess.run(['ar','-q',str(out),'debian-binary','control.tar.gz','data.tar.gz'],cwd=work,check=True)
+          PY
+          cp README_中文.md KeyBridge_VM_Socket5.lua "$CM_BUILD_DIR/output/"
+          cd ../KeyBridge_BLE_3.0
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("build-mac.sh")
+          t=p.read_text()
+          assert '$(uname -m)-apple-macos12.0' in t
+          p.write_text(t.replace('$(uname -m)-apple-macos12.0','arm64-apple-macos12.0'))
+          PY
+          bash build-mac.sh
+          xcrun lipo build/KeyBridgeBLEMac.app/Contents/MacOS/KeyBridgeBLEMac -verify_arch arm64
+          codesign --verify --strict build/KeyBridgeBLEMac.app
+          ditto -c -k --sequesterRsrc --keepParent build/KeyBridgeBLEMac.app "$CM_BUILD_DIR/output/KeyBridgeBLEMac.zip"
+          (cd "$CM_BUILD_DIR/output" && shasum -a 256 KeyBridgeSocketProxy *.deb *.lua *.zip > SHA256SUMS.txt)
+          cd "$CM_BUILD_DIR/output"
+          ditto -c -k --keepParent . "$CM_BUILD_DIR/KeyBridge-Socket-BLE-alpha5-3.zip"
+          
+    artifacts:
+      - KeyBridge-Socket-BLE-alpha5-3.zip
+      - output/*
