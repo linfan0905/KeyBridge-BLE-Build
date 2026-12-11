@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.keybridge.socket.ble</string>
+<key>CFBundleExecutable</key><string>KeyBridgeSocket</string>
+<key>CFBundleName</key><string>KeyBridge Socket BLE</string>
+<key>CFBundleDisplayName</key><string>KeyBridge Socket BLE</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundleShortVersionString</key><string>5.0.4</string>
+<key>MinimumOSVersion</key><string>14.0</string>
+<key>UIDeviceFamily</key><array><integer>2</integer></array>
+<key>NSBluetoothAlwaysUsageDescription</key><string>Connect to the approved Mac Bluetooth relay.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Receive encrypted keyboard reports from your virtual Mac.</string>
+<key>UIBackgroundModes</key><array><string>bluetooth-central</string></array>
+<key>UISupportedInterfaceOrientations~ipad</key><array><string>UIInterfaceOrientationPortrait</string><string>UIInterfaceOrientationPortraitUpsideDown</string><string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string></array>
+<key>UILaunchScreen</key><dict/>
+</dict></plist>
