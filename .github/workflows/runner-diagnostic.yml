@@ -1,0 +1,15 @@
+name: Runner availability diagnostic
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/runner-diagnostic.yml'
+  workflow_dispatch:
+permissions: {}
+jobs:
+  linux-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check runner availability
+        run: echo "GitHub-hosted runner started successfully"
