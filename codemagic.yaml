@@ -83,8 +83,46 @@ workflows:
                       else:t.addfile(info)
               with tarfile.open(work/archive,'r:gz') as t:
                   assert all(m.type in (tarfile.REGTYPE,tarfile.DIRTYPE) and not m.pax_headers for m in t.getmembers())
-          subprocess.run(['ar','-q',str(out),'debian-binary','control.tar.gz','data.tar.gz'],cwd=work,check=True)
+          # Write the Debian ar container directly; BSD ar can produce a
+          # symbol-table-only archive for these non-object members.
+          names = ('debian-binary','control.tar.gz','data.tar.gz')
+          with out.open('wb') as dest:
+              dest.write(b'!<arch>\n')
+              for name in names:
+                  payload = (work/name).read_bytes()
+                  header = (f'{name + "/":<16}{0:<12}{0:<6}{0:<6}{0o100644:o}'.ljust(48)
+                            + f'{len(payload):<10}' + '`\n').encode('ascii')
+                  assert len(header) == 60, (name, header)
+                  dest.write(header)
+                  dest.write(payload)
+                  if len(payload) % 2:
+                      dest.write(b'\n')
+          # Read the generated archive back and verify every member.
+          raw = out.read_bytes()
+          assert raw[:8] == b'!<arch>\n'
+          pos = 8
+          for name in names:
+              header = raw[pos:pos+60]
+              assert len(header) == 60 and header[58:60] == b'`\n'
+              assert header[:16].decode('ascii').strip().rstrip('/') == name
+              size = int(header[48:58])
+              assert raw[pos+60:pos+60+size] == (work/name).read_bytes()
+              pos += 60 + size + size % 2
+          assert pos == len(raw) and len(raw) > 10000
+          with tarfile.open(work/'control.tar.gz','r:gz') as t:
+              assert b'Package: local.keybridge.socket.ble' in t.extractfile('./control').read()
+          with tarfile.open(work/'data.tar.gz','r:gz') as t:
+              exe = t.extractfile('./Applications/KeyBridgeSocket.app/KeyBridgeSocket').read()
+              assert exe == (root/'Applications/KeyBridgeSocket.app/KeyBridgeSocket').read_bytes()
+              assert len(exe) > 10000
+              assert exe[:4] == bytes.fromhex('cffaedfe')
+          print(f'DEB verified: {out.name}, {len(raw)} bytes; all 3 members and app executable intact')
           PY
+          file "$CM_BUILD_DIR/output/KeyBridgeSocket-iPad-rootful.deb"
+          if command -v dpkg-deb >/dev/null; then
+            dpkg-deb --info "$CM_BUILD_DIR/output/KeyBridgeSocket-iPad-rootful.deb"
+            dpkg-deb --contents "$CM_BUILD_DIR/output/KeyBridgeSocket-iPad-rootful.deb"
+          fi
           cp README_中文.md KeyBridge_VM_Socket5.lua "$CM_BUILD_DIR/output/"
           cd ../KeyBridge_BLE_3.0
           python3 - <<'PY'
@@ -104,4 +142,3 @@ workflows:
           
     artifacts:
       - KeyBridge-Socket-BLE-alpha5-3.zip
-      - output/*
