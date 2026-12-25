@@ -1,6 +1,6 @@
 workflows:
   keybridge-awdl-probe:
-    name: KeyBridge AWDL Probe 0.1
+    name: KeyBridge AWDL Probe 0.2
     instance_type: mac_mini_m2
     max_build_duration: 15
     environment:
@@ -22,6 +22,7 @@ workflows:
           cat /tmp/kb-awdl-smoke.txt
           test "$rc" = 2
           grep -q 'KBAWDLProbe listen' /tmp/kb-awdl-smoke.txt
+          output/KBAWDLProbe-Mac --selftest
           APP=package/Applications/KBAWDLProbe.app
           xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 KBAWDLProbe.swift -o "$APP/KBAWDLProbe"
           cp Info.plist "$APP/Info.plist"
@@ -32,7 +33,7 @@ workflows:
           cat > package/DEBIAN/control <<'CONTROL'
           Package: local.keybridge.awdlprobe
           Name: KeyBridge AWDL Probe
-          Version: 0.1
+          Version: 0.2
           Architecture: iphoneos-arm
           Description: Standalone AWDL connectivity and timing test. No keyboard or mouse access.
           Maintainer: KeyBridge local
@@ -94,7 +95,7 @@ workflows:
           print('DEB verified:',out.name,len(raw),'bytes')
           PY
           (cd output && shasum -a 256 KBAWDLProbe* > SHA256SUMS.txt)
-          (cd output && ditto -c -k . "$CM_BUILD_DIR/KeyBridge-AWDL-Probe.zip")
+          (cd output && ditto -c -k . "$CM_BUILD_DIR/KeyBridge-AWDL-Probe-v02.zip")
           
     artifacts:
-      - KeyBridge-AWDL-Probe.zip
+      - KeyBridge-AWDL-Probe-v02.zip
