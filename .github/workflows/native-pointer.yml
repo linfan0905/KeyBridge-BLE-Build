@@ -1,0 +1,36 @@
+name: KeyBridge native pointer
+on:
+  push:
+    branches: ['native-pointer-20261225']
+    paths: ['NativePointer/**', '.github/workflows/native-pointer.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test native coordinate side channel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd NativePointer
+          mkdir -p output
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Pointer.swift -o /tmp/KBNativePointer-ci
+          python3 test.py /tmp/KBNativePointer-ci
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Pointer.swift -o output/KBNativePointer-Mac
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Pointer.swift -o output/KBNativePointer-iPad
+          xcrun --sdk iphoneos clang -dynamiclib -fblocks -fno-objc-arc -O2 -target arm64-apple-ios14.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -framework Foundation -framework UIKit -install_name /Library/MobileSubstrate/DynamicLibraries/KeyBridgeNativePointer.dylib Hook.m -o output/KeyBridgeNativePointer.dylib
+          for f in output/KBNativePointer-Mac output/KBNativePointer-iPad output/KeyBridgeNativePointer.dylib; do
+            codesign --force --sign - --timestamp=none "$f"
+            codesign --verify --strict "$f"
+            xcrun lipo "$f" -verify_arch arm64
+          done
+          (cd output && shasum -a 256 KBNativePointer-* KeyBridgeNativePointer.dylib > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeyBridge-Native-Pointer-v1
+          path: NativePointer/output/
+          retention-days: 7
+          if-no-files-found: error
