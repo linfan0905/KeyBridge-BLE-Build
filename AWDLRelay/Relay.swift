@@ -33,8 +33,9 @@ final class Framed {
         c.stateUpdateHandler={[weak self] s in guard let x=self,!x.closed else{return};switch s{
         case .ready:
             if x.requireAWDL && !path(x.c).split(separator:",").contains("awdl0"){x.close();return}
-            x.isReady=true;x.onReady?();x.header()
-        case .failed(_),.cancelled:x.close()
+            x.isReady=true;log("TCP wire ready path \(path(x.c))");x.onReady?();x.header()
+        case .failed(let e):log("TCP wire failed \(e)");x.close()
+        case .cancelled:x.close()
         default:break}}
         c.start(queue:q)
         q.asyncAfter(deadline:.now()+8){[weak self] in if let s=self,!s.isReady{s.close()}}
@@ -50,11 +51,11 @@ final class Framed {
         guard !closed else{return}
         c.receive(minimumIncompleteLength:4,maximumLength:4){[weak self] d,_,done,e in
             guard let x=self,!x.closed else{return}
-            guard e==nil,!done,let d=d,d.count==4 else{x.close();return}
-            let n=Int(num(d));guard n>0,n<=32768 else{x.close();return}
+            guard e==nil,!done,let d=d,d.count==4 else{log("TCP wire header closed: \(String(describing:e)) done=\(done) bytes=\(d?.count ?? -1)");x.close();return}
+            let n=Int(num(d));guard n>0,n<=32768 else{log("TCP wire invalid length \(n)");x.close();return}
             x.c.receive(minimumIncompleteLength:n,maximumLength:n){[weak x] d,_,done,e in
                 guard let x=x,!x.closed else{return}
-                guard e==nil,let d=d,d.count==n else{x.close();return}
+                guard e==nil,let d=d,d.count==n else{log("TCP wire body ended \(String(describing:e))");x.close();return}
                 x.onFrame?(d);if done{x.close()}else{x.header()}
             }
         }
@@ -143,7 +144,7 @@ final class Secure {
         wire.onReady={[weak self] in guard let x=self,x.guest else{return};x.cn=random(32);x.state=1;x.wire.send(Data([0x11])+x.cn)}
         wire.start()
         let t=DispatchSource.makeTimerSource(queue:q);timer=t;t.schedule(deadline:.now()+1,repeating:1)
-        t.setEventHandler{[weak self] in guard let x=self,!x.wire.closed else{return};if tick()-x.last>(x.ready ? 5:15){x.wire.close();return};if x.ready{x.send(4,0,Data())}}
+        t.setEventHandler{[weak self] in guard let x=self,!x.wire.closed else{return};if tick()-x.last>(x.ready ? 5:15){log("Secure handshake/heartbeat timed out state \(x.state)");x.wire.close();return};if x.ready{x.send(4,0,Data())}}
         t.resume()
     }
     func closed(){timer?.cancel();timer=nil;state=0;session=nil;let cb=onClose;onClose=nil;onReady=nil;onMessage=nil;cb?()}
@@ -159,9 +160,9 @@ final class Secure {
         do {
             if !ready{
                 if !guest && state==0 && d.count==33 && d.first==0x11 {
-                    cn=Data(d.dropFirst());sn=random(32);derive();state=2;wire.send(Data([0x12])+sn+proof(0x12))
+                    log("Mac received handshake");cn=Data(d.dropFirst());sn=random(32);derive();state=2;wire.send(Data([0x12])+sn+proof(0x12))
                 }else if guest && state==1 && d.count==65 && d.first==0x12 {
-                    sn=Data(d.dropFirst().prefix(32));guard HMAC<SHA256>.isValidAuthenticationCode(Data(d.suffix(32)),authenticating:helloTag+Data([0x12])+cn+sn,using:master) else{throw Fault.invalid}
+                    log("Guest received handshake reply");sn=Data(d.dropFirst().prefix(32));guard HMAC<SHA256>.isValidAuthenticationCode(Data(d.suffix(32)),authenticating:helloTag+Data([0x12])+cn+sn,using:master) else{throw Fault.invalid}
                     derive();wire.send(Data([0x13])+proof(0x13));state=3;onReady?()
                 }else if !guest && state==2 && d.count==33 && d.first==0x13 {
                     guard HMAC<SHA256>.isValidAuthenticationCode(Data(d.dropFirst()),authenticating:helloTag+Data([0x13])+cn+sn,using:master) else{throw Fault.invalid}
@@ -239,7 +240,7 @@ final class Relay {
                 let l=try listener(pt,datagram,mac && !p.test,p.test ? "127.0.0.1":nil)
                 if mac && !p.test{l.service=NWListener.Service(name:service,type:datagram ? "_kbbridge1._udp":"_kbbridge1._tcp",domain:"local.")}
                 listeners.append(l)
-                l.stateUpdateHandler={s in switch s{case .ready:log("iPad \(mac ? "AWDL":"VM") \(datagram ? "UDP":"TCP") ready");case .failed(let e):log("Listener failed: \(e)");exit(1);default:break}}
+                l.stateUpdateHandler={s in switch s{case .ready:log("iPad \(mac ? "AWDL":"VM") \(datagram ? "UDP":"TCP") ready port \(l.port?.rawValue ?? 0)");case .failed(let e):log("Listener failed: \(e)");exit(1);default:break}}
                 l.newConnectionHandler={[weak self] c in if datagram{self?.acceptUDP(c,mac)}else{self?.acceptTCP(c,mac)}}
                 l.start(queue:q)
             }
@@ -248,11 +249,12 @@ final class Relay {
         t.setEventHandler{[weak self] in guard let x=self else{return};for d in Array(x.up.values){if tick()-d.last>8{d.close()}}};t.resume()
     }
     func acceptTCP(_ c:NWConnection,_ mac:Bool){
-        if peers[mac] != nil{c.cancel();return}
+        if peers[mac] != nil{log("Relay TCP duplicate \(mac)");c.cancel();return}
+        log("Relay accepted TCP side mac=\(mac)")
         let w=Framed(c,awdl:mac && !p.test);peers[mac]=w
         w.onFrame={[weak self,weak w] d in guard let x=self,x.peers[mac]===w else{return}
             if let other=x.peers[!mac]{other.send(d)}
-            else if x.pending[mac]==nil,d.count<=65{x.pending[mac]=d}
+            else if x.pending[mac]==nil,d.count<=65{x.pending[mac]=d;log("Relay awaiting other peer")}
             else{w?.close()}
         }
         w.onClose={[weak self,weak w] in guard let x=self,x.peers[mac]===w else{return}

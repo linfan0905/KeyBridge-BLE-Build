@@ -17,7 +17,7 @@ jobs:
           set -euo pipefail
           cd AWDLRelay
           mkdir -p out
-          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Relay.swift -o /tmp/KBAWDLRelay-ci
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Relay.swift -o /tmp/KBAWDLRelay-ci
           python3 test.py /tmp/KBAWDLRelay-ci
           xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Relay.swift -o out/KBAWDLRelay
           codesign --force --sign - --timestamp=none out/KBAWDLRelay
