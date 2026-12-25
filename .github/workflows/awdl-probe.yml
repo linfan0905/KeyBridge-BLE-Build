@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   package:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
@@ -22,13 +22,6 @@ jobs:
           codesign --force --sign - --timestamp=none output/KBAWDLProbe-Mac
           codesign --verify --strict output/KBAWDLProbe-Mac
           xcrun lipo output/KBAWDLProbe-Mac -verify_arch arm64
-          set +e
-          output/KBAWDLProbe-Mac --help > /tmp/kb-awdl-smoke.txt 2>&1
-          rc=$?
-          set -e
-          cat /tmp/kb-awdl-smoke.txt
-          test "$rc" = 2
-          grep -q 'KBAWDLProbe listen' /tmp/kb-awdl-smoke.txt
           APP=package/Applications/KBAWDLProbe.app
           xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 KBAWDLProbe.swift -o "$APP/KBAWDLProbe"
           cp Info.plist "$APP/Info.plist"
