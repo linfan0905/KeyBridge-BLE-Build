@@ -45,7 +45,12 @@ func pathNames(_ c:NWConnection) -> String {
 func tokenValid(_ t:String)->Bool {
     t.count == 32 && t.allSatisfy { "0123456789abcdef".contains($0) }
 }
-func name(_ token:String)->String { "KB-AWDL-"+String(token.prefix(8)) }
+func name(_ token:String)->String { "KB-AWDL-"+token }
+func probeNonce(_ service:String)->String? {
+    let prefix="KB-AWDL-"
+    guard service.hasPrefix(prefix) else{return nil}
+    let t=String(service.dropFirst(prefix.count));return tokenValid(t) ? t:nil
+}
 
 final class Timing {
     var seen=Set<Int>(),last:UInt64=0,gaps=0,longGaps=0,bursts=0,maxGap=0.0
@@ -122,7 +127,8 @@ final class Echo {
     }
 }
 final class Channel {
-    let tcp:Bool,token:String
+    let tcp:Bool
+    var token:String
     let done:()->Void
     var browser:NWBrowser?,conn:NWConnection?,timer:DispatchSourceTimer?
     var started=false,finished=false,handshake=false,tries=0,sent=0,errors=0
@@ -138,12 +144,22 @@ final class Channel {
         }
         b.browseResultsChangedHandler={[weak self] results,_ in
             guard let self=self,self.conn==nil,!self.finished else{return}
-            for result in results {
-                guard case let .service(n,t,d,_)=result.endpoint,n==name(self.token),let awdl=result.interfaces.first(where:{$0.name=="awdl0"}) else{continue}
-                log("\(label(self.tcp)) 发现 awdl0")
-                let p=parameters(self.tcp);p.requiredInterface=awdl
-                self.connect(NWConnection(to:.service(name:n,type:t,domain:d,interface:awdl),using:p));break
+            // This is a synthetic echo probe, not an input authorization service.
+            // A random session nonce in the Bonjour name identifies the matching two listeners automatically.
+            let matches=results.compactMap { result -> (String,String,String,NWInterface,String)? in
+                guard case let .service(n,t,d,_)=result.endpoint,let nonce=probeNonce(n),
+                      (self.token.isEmpty || self.token==nonce),
+                      let awdl=result.interfaces.first(where:{$0.name=="awdl0"}) else{return nil}
+                return (n,t,d,awdl,nonce)
             }
+            if Set(matches.map{$0.4}).count>1 {
+                self.finish("找到多个测试Mac，请只保留一个测试程序运行");return
+            }
+            guard let (n,t,d,awdl,nonce)=matches.first else{return}
+            self.token=nonce
+            log("\(label(self.tcp)) 自动发现Mac，路径 awdl0")
+            let p=parameters(self.tcp);p.requiredInterface=awdl
+            self.connect(NWConnection(to:.service(name:n,type:t,domain:d,interface:awdl),using:p))
         }
         b.start(queue:queue)
         queue.asyncAfter(deadline:.now()+35){[weak self] in if let s=self,!s.started,!s.finished{s.finish("35秒内未建立AWDL路径")}}
@@ -224,7 +240,7 @@ final class Probe {
     }
     func next(){
         guard !finished else{return}
-        let u=Channel(false,token){[weak self] in self?.stop()}
+        let u=Channel(false,first?.token ?? token){[weak self] in self?.stop()}
         second=u;u.start()
     }
     func stop(){
@@ -242,11 +258,12 @@ if args == ["--selftest"] {
     for i in [0,1,1199,9999] { precondition(packet(t,i).count==42);precondition(decode(packet(t,i),t)==i) }
     precondition(decode(packet(t,3),String(repeating:"b",count:32))==nil)
     precondition(decode(packet(t,1200),t)==nil)
+    precondition(probeNonce(name(t))==t && probeNonce("KB-AWDL-invalid")==nil)
     log("Synthetic frame test passed");return
 }
 if args == ["listen"] {
     let token=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
-    log("一次性测试码（输入iPad，不需发给任何人）：\(token)")
+    log("AWDL 0.3 自动发现测试启动；iPad 点击开始即可，无需输入码。")
     let e=Echo(token)
     do{try e.start();withExtendedLifetime(e){dispatchMain()}}catch{log("启动失败：\(error)");exit(1)}
 } else if args.count==2,args[0]=="probe",tokenValid(args[1]) {
@@ -259,19 +276,15 @@ if args == ["listen"] {
 }
 #else
 final class ViewController:UIViewController {
-    let input=UITextField()
-    let output=UITextView()
+        let output=UITextView()
     let startButton=UIButton(type:.system), stopButton=UIButton(type:.system), copyButton=UIButton(type:.system)
     var probe:Probe?
     override func viewDidLoad(){
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        let title=UILabel();title.text="KeyBridge AWDL 测试 0.2";title.font = .boldSystemFont(ofSize:25)
+        let title=UILabel();title.text="KeyBridge AWDL 测试 0.3";title.font = .boldSystemFont(ofSize:25)
         let subtitle=UILabel();subtitle.numberOfLines=0
-        subtitle.text="只发送合成坐标测试包。不会修改现有 KeyBridge、越狱、Wi-Fi 或虚拟机。请先启动实体 Mac 监听。"
-        input.placeholder="输入实体 Mac 显示的32位测试码"
-        input.borderStyle = .roundedRect
-        input.autocorrectionType = .no;input.autocapitalizationType = .none;input.clearButtonMode = .whileEditing
+        subtitle.text="只发送合成坐标测试包。不会修改现有 KeyBridge、越狱、Wi-Fi 或虚拟机。请先启动实体 Mac 监听，直接点击开始，无需配对码。"
         startButton.setTitle("开始 TCP＋UDP 验证",for:.normal)
         stopButton.setTitle("停止",for:.normal);stopButton.isEnabled=false
         copyButton.setTitle("复制结果",for:.normal)
@@ -281,7 +294,7 @@ final class ViewController:UIViewController {
         let buttons=UIStackView(arrangedSubviews:[startButton,stopButton,copyButton]);buttons.axis = .horizontal;buttons.spacing=12;buttons.distribution = .fillEqually
         output.isEditable=false;output.font = .monospacedSystemFont(ofSize:15,weight:.regular)
         output.backgroundColor = .secondarySystemBackground
-        let stack=UIStackView(arrangedSubviews:[title,subtitle,input,buttons,output])
+        let stack=UIStackView(arrangedSubviews:[title,subtitle,buttons,output])
         stack.axis = .vertical;stack.spacing=14;stack.translatesAutoresizingMaskIntoConstraints=false
         view.addSubview(stack)
         NSLayoutConstraint.activate([stack.topAnchor.constraint(equalTo:view.safeAreaLayoutGuide.topAnchor,constant:24),stack.leadingAnchor.constraint(equalTo:view.safeAreaLayoutGuide.leadingAnchor,constant:24),stack.trailingAnchor.constraint(equalTo:view.safeAreaLayoutGuide.trailingAnchor,constant:-24),stack.bottomAnchor.constraint(equalTo:view.safeAreaLayoutGuide.bottomAnchor,constant:-24),output.heightAnchor.constraint(greaterThanOrEqualToConstant:160)])
@@ -292,11 +305,9 @@ final class ViewController:UIViewController {
         }
     }
     @objc func startProbe(){
-        let token=(input.text ?? "").trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
-        guard tokenValid(token) else{output.text="请输入完整的32位临时配对码。";return}
         view.endEditing(true);output.text="准备双通道 AWDL 测试…\n"
         startButton.isEnabled=false;stopButton.isEnabled=true
-        let p=Probe(token){[weak self] in DispatchQueue.main.async{self?.probe=nil;self?.startButton.isEnabled=true;self?.stopButton.isEnabled=false}}
+        let p=Probe(""){[weak self] in DispatchQueue.main.async{self?.probe=nil;self?.startButton.isEnabled=true;self?.stopButton.isEnabled=false}}
         probe=p;queue.async{p.start()}
     }
     @objc func stopProbe(){guard let p=probe else{return};queue.async{p.stop()}}
