@@ -1,0 +1,80 @@
+name: KeyBridge AWDL independent probe
+on:
+  push:
+    branches: ['awdl-probe-20261225']
+    paths: ['AWDLProbe/**', '.github/workflows/awdl-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build independent macOS and iPadOS probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd AWDLProbe
+          mkdir -p output package/Applications/KBAWDLProbe.app package/DEBIAN
+          xcrun --sdk macosx swiftc -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 KBAWDLProbe.swift -o output/KBAWDLProbe-Mac
+          codesign --force --sign - --timestamp=none output/KBAWDLProbe-Mac
+          codesign --verify --strict output/KBAWDLProbe-Mac
+          xcrun lipo output/KBAWDLProbe-Mac -verify_arch arm64
+          APP=package/Applications/KBAWDLProbe.app
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 KBAWDLProbe.swift -o "$APP/KBAWDLProbe"
+          cp Info.plist "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
+          codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --strict "$APP"
+          xcrun lipo "$APP/KBAWDLProbe" -verify_arch arm64
+          cat > package/DEBIAN/control <<'CONTROL'
+          Package: local.keybridge.awdlprobe
+          Name: KeyBridge AWDL Probe
+          Version: 0.1
+          Architecture: iphoneos-arm
+          Description: Standalone AWDL connectivity and timing test. No keyboard or mouse access.
+          Maintainer: KeyBridge local
+          Section: Utilities
+          CONTROL
+          cat > package/DEBIAN/postinst <<'POST'
+          #!/bin/sh
+          if command -v uicache >/dev/null; then uicache -p /Applications/KBAWDLProbe.app || true; fi
+          exit 0
+          POST
+          cat > package/DEBIAN/postrm <<'POST'
+          #!/bin/sh
+          if command -v uicache >/dev/null; then uicache -u /Applications/KBAWDLProbe.app || true; fi
+          exit 0
+          POST
+          chmod 755 package/DEBIAN/postinst package/DEBIAN/postrm
+          python3 - <<'PY'
+          from pathlib import Path
+          import tarfile,subprocess
+          root=Path('package').resolve()
+          work=Path('deb-work').resolve()
+          work.mkdir()
+          out=Path('output/KBAWDLProbe-iPad-rootful.deb').resolve()
+          (work/'debian-binary').write_bytes(b'2.0\n')
+          def tar(path,entries):
+              with tarfile.open(path,'w:gz',format=tarfile.USTAR_FORMAT) as t:
+                  for f,n in entries:
+                      i=t.gettarinfo(str(f),arcname='./'+n)
+                      i.uid=i.gid=0;i.uname=i.gname='root'
+                      if f.is_file():
+                          with f.open('rb') as h:t.addfile(i,h)
+                      else:t.addfile(i)
+          tar(work/'control.tar.gz',[(f,f.name) for f in sorted((root/'DEBIAN').iterdir())])
+          app=root/'Applications'/'KBAWDLProbe.app'
+          tar(work/'data.tar.gz',[(f,str(f.relative_to(root))) for f in [app]+sorted(app.rglob('*'))])
+          subprocess.run(['ar','-q',str(out),'debian-binary','control.tar.gz','data.tar.gz'],cwd=work,check=True)
+          assert out.read_bytes().startswith(b'!<arch>\n')
+          PY
+          (cd output && shasum -a 256 KBAWDLProbe* > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeyBridge-AWDL-Probe
+          path: AWDLProbe/output/
+          retention-days: 7
+          if-no-files-found: error
