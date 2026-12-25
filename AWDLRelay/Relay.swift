@@ -383,7 +383,7 @@ final class Endpoint {
             let k=SymmetricKey(data:Data(SHA256.hash(data:Data(("KeyBridgeAWDL1:"+secret.lowercased()).utf8))))
             var p=test ? Ports.testRelay : Ports()
             if test{p.localTCP=guest ? 19775:19765;p.localUDP=guest ? 19778:19768}
-            let ip=guest ? (a.count>2 ? a[2]:"192.168.64.1"):"127.0.0.1"
+            let ip=guest ? (a.count>2 ? a[2]:(test ? "127.0.0.1":"192.168.64.1")):"127.0.0.1"
             let e=Endpoint(guest,p,ip,k);try e.start();withExtendedLifetime(e){dispatchMain()}
             #else
             throw Fault.invalid
