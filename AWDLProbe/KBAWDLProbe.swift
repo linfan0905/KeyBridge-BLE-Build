@@ -178,6 +178,8 @@ final class Probe {
     }
 }
 #if os(macOS)
+@main struct MacEntry {
+    static func main() {
 let args=Array(CommandLine.arguments.dropFirst())
 if args == ["listen"] {
     let token=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
@@ -188,6 +190,9 @@ if args == ["listen"] {
     let p=Probe(args[1],completion:{exit(0)});p.start();withExtendedLifetime(p){dispatchMain()}
 } else {
     log("用法：KBAWDLProbe listen | probe <一次性测试码>");exit(2)
+}
+
+    }
 }
 #else
 final class ViewController:UIViewController {

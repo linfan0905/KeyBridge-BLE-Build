@@ -18,7 +18,7 @@ jobs:
           set -euo pipefail
           cd AWDLProbe
           mkdir -p output package/Applications/KBAWDLProbe.app package/DEBIAN
-          xcrun --sdk macosx swiftc -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 KBAWDLProbe.swift -o output/KBAWDLProbe-Mac
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 KBAWDLProbe.swift -o output/KBAWDLProbe-Mac
           codesign --force --sign - --timestamp=none output/KBAWDLProbe-Mac
           codesign --verify --strict output/KBAWDLProbe-Mac
           xcrun lipo output/KBAWDLProbe-Mac -verify_arch arm64
