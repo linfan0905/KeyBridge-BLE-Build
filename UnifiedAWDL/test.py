@@ -9,7 +9,7 @@ class TCP(socketserver.BaseRequestHandler):
 class UDP(socketserver.BaseRequestHandler):
     def handle(self):
         d,s=self.request
-        if d.startswith(b'KBH1|'):native_q.put(d)
+        if d.startswith((b'KBH1|',b'KBH2|')):native_q.put(d)
         else:s.sendto(d,self.client_address)
 class T(socketserver.ThreadingTCPServer):
     allow_reuse_address=True
@@ -70,18 +70,28 @@ with tempfile.TemporaryDirectory() as t:
                         return
                 except OSError:pass
         raise RuntimeError('UDP end-to-end failed')
-    def native_test():
+    def native_test(direct=False):
         ctrl=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);raw=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
         sid='vm-native-001';end=time.monotonic()+12
         try:
             while time.monotonic()<end:
-                ctrl.sendto((sid+'|0.6').encode(),('127.0.0.1',19979));raw.sendto(b'KBP1'+struct.pack('!II',500000,700000),('127.0.0.1',19978))
+                body=(('KBD1|'+sid+'|0.6|0|0|1920|1080|1876502') if direct else (sid+'|0.6')).encode()
+                if direct:body+=b'|'+hmac.new(b'a'*48,body,hashlib.sha256).hexdigest().encode()
+                ctrl.sendto(body,('127.0.0.1',19979));raw.sendto(b'KBP1'+struct.pack('!II',500000,700000),('127.0.0.1',19978))
                 try:d=native_q.get(timeout=.4)
                 except queue.Empty:continue
                 body,tag=d.decode().rsplit('|',1);assert hmac.compare_digest(tag,hmac.new(b'a'*48,body.encode(),hashlib.sha256).hexdigest())
-                k,s,seq,x,y=body.split('|');assert k=='KBH1' and s==sid and int(x)==500000 and abs(int(y)-833333)<=1
-                print('Native host path on shared AWDL socket passed');break
+                k,s,seq,x,y=body.split('|');assert s==sid and int(x)==500000 and abs(int(y)-833333)<=1
+                if direct and k=='KBH1':continue
+                assert k==('KBH2' if direct else 'KBH1')
+                print('Native direct lease validated' if direct else 'Native host path on shared AWDL socket passed');break
             else:raise RuntimeError('Unified native pointer did not arrive')
+            if direct:
+                time.sleep(.25)
+                while not native_q.empty():native_q.get_nowait()
+                raw.sendto(b'KBP1'+struct.pack('!II',500000,700000),('127.0.0.1',19978))
+                d=native_q.get(timeout=.5);assert d.startswith(b'KBH1|'),d
+                print('Expired direct lease falls back to original receiver')
             ctrl.sendto(b'OFF',('127.0.0.1',19979));time.sleep(.7)
             while not native_q.empty():native_q.get_nowait()
             raw.sendto(b'KBP1'+struct.pack('!II',600000,600000),('127.0.0.1',19978))
@@ -107,7 +117,7 @@ with tempfile.TemporaryDirectory() as t:
             assert relay.poll() is None
             c.sendall(b'after-listener-recovery');assert c.recv(100)==b'after-listener-recovery'
             print('Listener failure recovered without dropping existing authenticated TCP')
-        udp_test();native_test()
+        udp_test();native_test();native_test(True)
         m.terminate();m.wait(timeout=4)
         time.sleep(1)
         launch('--mac-test',secret,nk)

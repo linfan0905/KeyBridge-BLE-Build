@@ -4,6 +4,9 @@ import CryptoKit
 import Security
 import Dispatch
 import Darwin
+#if os(macOS)
+import CoreGraphics
+#endif
 
 let q = DispatchQueue.main
 func log(_ s:String){print(s);fflush(stdout)}
@@ -309,6 +312,8 @@ final class NativeMacMux{
     var ctrl:NWListener?,ctrlPeer:Datagram?,toReceiver:Datagram?
     var cipher:MuxCrypto?,nonce=Data(),activePath=false,lastReply=0.0,lastLocal=0.0
     var sid="",area=0.6,sequence=UInt64(Date().timeIntervalSince1970*1000000)
+    var directFrame:(Double,Double,Double,Double,Int64)?,directAt=0.0
+    var lastPermissionCheck = -10.0,postPermission=false,requestedPermission=false,directAnnounced=false
     var timer:DispatchSourceTimer?
     init(_ k:SymmetricKey,_ t:SymmetricKey,_ p:Ports){key=k;token=t;self.p=p}
     func start()throws{
@@ -322,12 +327,50 @@ final class NativeMacMux{
         let t=DispatchSource.makeTimerSource(queue:q);timer=t;t.schedule(deadline:.now(),repeating:.milliseconds(300));t.setEventHandler{[weak self] in self?.maintain()};t.resume()
     }
     func begin(){activePath=true;nonce=random(16);cipher=nil;lastReply=tick()}
-    func reset(){activePath=false;cipher=nil}
+    func reset(){activePath=false;cipher=nil;directFrame=nil;directAnnounced=false}
     func accept(_ n:NWConnection){
         ctrlPeer?.close();let u=Datagram(n);ctrlPeer=u
-        u.onData={[weak self,weak u] d in guard let x=self,x.ctrlPeer===u else{return};if let v=nativeControl(d){x.sid=v.0;x.area=v.1;x.lastLocal=tick()}else{x.sid="";x.lastLocal=0}}
-        u.onClose={[weak self,weak u] in if let x=self,x.ctrlPeer===u{x.ctrlPeer=nil;x.sid="";x.lastLocal=0}}
+        u.onData={[weak self,weak u] d in guard let x=self,x.ctrlPeer===u else{return};x.localControl(d)}
+        u.onClose={[weak self,weak u] in if let x=self,x.ctrlPeer===u{x.ctrlPeer=nil;x.sid="";x.lastLocal=0;x.directFrame=nil}}
         u.start()
+    }
+    func localControl(_ d:Data){
+        directFrame=nil
+        if let s=String(data:d,encoding:.utf8),s.hasPrefix("KBD1|"),s.utf8.count<=400 {
+            let f=s.split(separator:"|",omittingEmptySubsequences:false)
+            guard f.count==9,let v=nativeControl(Data((String(f[1])+"|"+String(f[2])).utf8)),
+                  let x=Double(f[3]),let y=Double(f[4]),let w=Double(f[5]),let h=Double(f[6]),let marker=Int64(f[7]),
+                  [x,y,w,h].allSatisfy({$0.isFinite}),abs(x)<100000,abs(y)<100000,w>1,h>1,w<=32768,h<=32768,marker==1876502 else{return}
+            let body=f.dropLast().joined(separator:"|")
+            guard f[8]==nativeHex(nativeHMAC(token,Data(body.utf8))) else{return}
+            sid=v.0;area=v.1;lastLocal=tick();directAt=lastLocal;directFrame=(x,y,w,h,marker)
+        }else if let v=nativeControl(d){sid=v.0;area=v.1;lastLocal=tick()}
+        else{sid="";lastLocal=0}
+    }
+    func postDirect(_ x:Int,_ y:Int)->Bool{
+        guard let f=directFrame,tick()-directAt<0.18 else{return false}
+        if p.test{return true}
+        #if os(macOS)
+        if tick()-lastPermissionCheck>1{
+            lastPermissionCheck=tick();postPermission=CGPreflightPostEventAccess()
+            if !postPermission && !requestedPermission{
+                requestedPermission=true
+                log("Native direct pointer needs Accessibility authorization; existing Hammerspoon path remains available")
+                _=CGRequestPostEventAccess()
+            }
+        }
+        guard postPermission else{return false}
+        let pressed=CGEventSource.buttonState(.combinedSessionState,button:.left) || CGEventSource.buttonState(.combinedSessionState,button:.right) || CGEventSource.buttonState(.combinedSessionState,button:.center)
+        let blocked:CGEventFlags=[.maskCommand,.maskShift,.maskAlternate,.maskControl,.maskSecondaryFn]
+        guard !pressed,CGEventSource.flagsState(.combinedSessionState).intersection(blocked).isEmpty else{return false}
+        let pt=CGPoint(x:f.0+Double(x)/1000000*(f.2-1),y:f.1+Double(y)/1000000*(f.3-1))
+        guard let e=CGEvent(mouseEventSource:nil,mouseType:.mouseMoved,mouseCursorPosition:pt,mouseButton:.left) else{return false}
+        e.flags=[];e.setIntegerValueField(.eventSourceUserData,value:f.4);e.post(tap:.cghidEventTap)
+        if !directAnnounced{directAnnounced=true;log("Native direct CoreGraphics pointer active")}
+        return true
+        #else
+        return false
+        #endif
     }
     func maintain(){
         if toReceiver==nil || toReceiver?.closed==true{toReceiver=Datagram(connection("127.0.0.1",p.localUDP,true));toReceiver?.start()}
@@ -350,7 +393,7 @@ final class NativeMacMux{
         guard tick()-lastLocal<1.1,!sid.isEmpty,let s=String(data:data,encoding:.utf8) else{return}
         let f=s.split(separator:"|",omittingEmptySubsequences:false)
         guard f.count==3,f[0]==sid,let x=Int(f[1]),let y=Int(f[2]),x>=0,x<=1000000,y>=0,y<=1000000 else{return}
-        sequence+=1;let body="KBH1|\(sid)|\(sequence)|\(x)|\(y)"
+        sequence+=1;let kind=postDirect(x,y) ? "KBH2":"KBH1";let body="\(kind)|\(sid)|\(sequence)|\(x)|\(y)"
         toReceiver?.send(Data((body+"|"+nativeHex(nativeHMAC(token,Data(body.utf8)))).utf8))
     }
 }
@@ -543,7 +586,7 @@ final class Endpoint {
     static func main(){
         let a=Array(CommandLine.arguments.dropFirst())
         do{
-            if a==["--version"]{log("KeyBridge unified AWDL relay 1.1.1");return}
+            if a==["--version"]{log("KeyBridge Mac direct pointer relay 1.2");return}
             if a.first=="--relay" || a.first=="--relay-test" {
                 let test=a.first=="--relay-test";let kp=a.count>1 ? a[1] : "/usr/local/share/keybridge-native/key.bin"
                 let r=Relay(test ? .testRelay : Ports(),nativeKey(kp));try r.start();withExtendedLifetime(r){dispatchMain()}

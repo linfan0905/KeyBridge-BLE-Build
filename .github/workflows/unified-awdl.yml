@@ -1,4 +1,4 @@
-name: Unified AWDL iPad listener recovery
+name: Native Mac pointer dispatch
 on:
   push:
     branches: ['unified-awdl-20261226']
@@ -19,16 +19,16 @@ jobs:
           mkdir -p output
           xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Relay.swift -o /tmp/KBUnified-ci
           python3 test.py /tmp/KBUnified-ci
-          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Relay.swift -o output/keybridge-awdl-relay
-          for f in output/keybridge-awdl-relay; do
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Relay.swift -o output/KBAWDLRelay
+          for f in output/KBAWDLRelay; do
             codesign --force --sign - --timestamp=none "$f"
             codesign --verify --strict "$f"
             xcrun lipo "$f" -verify_arch arm64
           done
-          (cd output && shasum -a 256 keybridge-awdl-relay > SHA256SUMS.txt)
+          (cd output && shasum -a 256 KBAWDLRelay > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: KeyBridge-Unified-AWDL-v111-iPad
+          name: KeyBridge-Direct-Mac-v12
           path: UnifiedAWDL/output/
           retention-days: 7
           if-no-files-found: error
