@@ -1,144 +1,100 @@
 workflows:
-  keybridge-alpha53:
-    name: KeyBridge Socket BLE Alpha 5.3
+  keybridge-awdl-probe:
+    name: KeyBridge AWDL Probe 0.1
     instance_type: mac_mini_m2
-    max_build_duration: 20
+    max_build_duration: 15
     environment:
       xcode: latest
     scripts:
-      - name: Compile test and package KeyBridge
+      - name: Compile and verify independent AWDL probe
         script: |
-          #!/bin/bash
           set -euo pipefail
-          cd "$CM_BUILD_DIR"
-          xcodebuild -version
-          uname -m
-          cd KeyBridge_Socket_5.0
-          mkdir -p build/pkg/Applications/KeyBridgeSocket.app build/pkg/DEBIAN "$CM_BUILD_DIR/output"
-          APP="$PWD/build/pkg/Applications/KeyBridgeSocket.app"
-          xcrun --sdk iphoneos swiftc -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Wire.swift ../KeyBridge_BLE_3.0/Sources/Common.swift IPadRelay.swift IPadApp.swift -o "$APP/KeyBridgeSocket"
+          cd "$CM_BUILD_DIR/AWDLProbe"
+          mkdir -p output package/Applications/KBAWDLProbe.app package/DEBIAN
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 KBAWDLProbe.swift -o output/KBAWDLProbe-Mac
+          codesign --force --sign - --timestamp=none output/KBAWDLProbe-Mac
+          codesign --verify --strict output/KBAWDLProbe-Mac
+          xcrun lipo output/KBAWDLProbe-Mac -verify_arch arm64
+          set +e
+          output/KBAWDLProbe-Mac --help > /tmp/kb-awdl-smoke.txt 2>&1
+          rc=$?
+          set -e
+          cat /tmp/kb-awdl-smoke.txt
+          test "$rc" = 2
+          grep -q 'KBAWDLProbe listen' /tmp/kb-awdl-smoke.txt
+          APP=package/Applications/KBAWDLProbe.app
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 KBAWDLProbe.swift -o "$APP/KBAWDLProbe"
           cp Info.plist "$APP/Info.plist"
+          plutil -lint "$APP/Info.plist"
           codesign --force --sign - --timestamp=none "$APP"
-          codesign --verify --verbose=2 "$APP"
-          xcrun lipo "$APP/KeyBridgeSocket" -verify_arch arm64
-          # Verify compact/legacy authenticated frames and fragmentation.
-          xcrun --sdk macosx swiftc -swift-version 5 -O ../KeyBridge_BLE_3.0/Sources/Common.swift ../KeyBridge_BLE_3.0/Sources/CodecTest.swift -o build/CodecTest
-          build/CodecTest
-          if command -v luac >/dev/null; then luac -p KeyBridge_VM_Socket5.lua; fi
-          # Test the same listener on the native runner before packaging.
-          xcrun --sdk macosx swiftc -swift-version 5 -O Wire.swift GuestProxy.swift -o build/ProxyNativeTest
-          build/ProxyNativeTest --test-listener > build/listener.log 2>&1 &
-          TEST_PID=$!
-          trap 'kill "$TEST_PID" 2>/dev/null || true' EXIT
-          for i in $(seq 1 20); do
-            if lsof -nP -a -p "$TEST_PID" -iTCP:18767 -sTCP:LISTEN > build/listener.bind 2>/dev/null; then break; fi
-            if ! kill -0 "$TEST_PID" 2>/dev/null; then cat build/listener.log; exit 1; fi
-            sleep 0.5
-          done
-          cat build/listener.log build/listener.bind
-          grep -F '127.0.0.1:18767 (LISTEN)' build/listener.bind
-          grep -F 'VM 本地代理就绪' build/listener.log
-          kill "$TEST_PID"
-          wait "$TEST_PID" || true
-          trap - EXIT
-          xcrun --sdk macosx swiftc -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Wire.swift GuestProxy.swift -o "$CM_BUILD_DIR/output/KeyBridgeSocketProxy"
-          codesign --force --sign - --timestamp=none "$CM_BUILD_DIR/output/KeyBridgeSocketProxy"
-          codesign --verify "$CM_BUILD_DIR/output/KeyBridgeSocketProxy"
-          xcrun lipo "$CM_BUILD_DIR/output/KeyBridgeSocketProxy" -verify_arch arm64
-          cat > build/pkg/DEBIAN/control <<'CONTROL'
-          Package: local.keybridge.socket.ble
-          Name: KeyBridge Socket BLE
-          Version: 5.0~alpha4
+          codesign --verify --strict "$APP"
+          xcrun lipo "$APP/KBAWDLProbe" -verify_arch arm64
+          cat > package/DEBIAN/control <<'CONTROL'
+          Package: local.keybridge.awdlprobe
+          Name: KeyBridge AWDL Probe
+          Version: 0.1
           Architecture: iphoneos-arm
-          Description: Encrypted VM socket to custom BLE relay, no shared files.
+          Description: Standalone AWDL connectivity and timing test. No keyboard or mouse access.
           Maintainer: KeyBridge local
           Section: Utilities
           CONTROL
-          cat > build/pkg/DEBIAN/postinst <<'POST'
+          cat > package/DEBIAN/postinst <<'POST'
           #!/bin/sh
-          if command -v uicache >/dev/null; then uicache -p /Applications/KeyBridgeSocket.app || true; fi
+          if command -v uicache >/dev/null; then uicache -p /Applications/KBAWDLProbe.app || true; fi
           exit 0
           POST
-          cat > build/pkg/DEBIAN/postrm <<'POST'
+          cat > package/DEBIAN/postrm <<'POST'
           #!/bin/sh
-          if command -v uicache >/dev/null; then uicache -u /Applications/KeyBridgeSocket.app || true; fi
+          if command -v uicache >/dev/null; then uicache -u /Applications/KBAWDLProbe.app || true; fi
           exit 0
           POST
-          chmod 755 build/pkg/DEBIAN/postinst build/pkg/DEBIAN/postrm
+          chmod 755 package/DEBIAN/postinst package/DEBIAN/postrm
           python3 - <<'PY'
           from pathlib import Path
-          import tarfile, subprocess, os
-          root=Path('build/pkg').resolve()
-          work=Path('build/deb').resolve()
-          work.mkdir(parents=True,exist_ok=True)
-          out=Path(os.environ['CM_BUILD_DIR'])/'output'/'KeyBridgeSocket-iPad-rootful.deb'
+          import tarfile,subprocess
+          root=Path('package').resolve()
+          work=Path('deb-work').resolve()
+          work.mkdir()
+          out=Path('output/KBAWDLProbe-iPad-rootful.deb').resolve()
           (work/'debian-binary').write_bytes(b'2.0\n')
-          for archive,base,files in [('control.tar.gz',root/'DEBIAN',sorted((root/'DEBIAN').iterdir())),('data.tar.gz',root,sorted((root/'Applications').rglob('*')))]:
-              with tarfile.open(work/archive,'w:gz',format=tarfile.USTAR_FORMAT) as t:
-                  for f in files:
-                      info=t.gettarinfo(str(f),arcname='./'+str(f.relative_to(base)))
-                      info.uid=info.gid=0;info.uname=info.gname='root'
+          def tar(path,entries):
+              with tarfile.open(path,'w:gz',format=tarfile.USTAR_FORMAT) as t:
+                  for f,n in entries:
+                      i=t.gettarinfo(str(f),arcname='./'+n)
+                      i.uid=i.gid=0;i.uname=i.gname='root'
                       if f.is_file():
-                          with f.open('rb') as stream:t.addfile(info,stream)
-                      else:t.addfile(info)
-              with tarfile.open(work/archive,'r:gz') as t:
-                  assert all(m.type in (tarfile.REGTYPE,tarfile.DIRTYPE) and not m.pax_headers for m in t.getmembers())
-          # Write the Debian ar container directly; BSD ar can produce a
-          # symbol-table-only archive for these non-object members.
-          names = ('debian-binary','control.tar.gz','data.tar.gz')
-          with out.open('wb') as dest:
-              dest.write(b'!<arch>\n')
-              for name in names:
-                  payload = (work/name).read_bytes()
-                  header = (f'{name + "/":<16}{0:<12}{0:<6}{0:<6}{0o100644:o}'.ljust(48)
-                            + f'{len(payload):<10}' + '`\n').encode('ascii')
-                  assert len(header) == 60, (name, header)
-                  dest.write(header)
-                  dest.write(payload)
-                  if len(payload) % 2:
-                      dest.write(b'\n')
-          # Read the generated archive back and verify every member.
-          raw = out.read_bytes()
-          assert raw[:8] == b'!<arch>\n'
-          pos = 8
-          for name in names:
-              header = raw[pos:pos+60]
-              assert len(header) == 60 and header[58:60] == b'`\n'
-              assert header[:16].decode('ascii').strip().rstrip('/') == name
-              size = int(header[48:58])
-              assert raw[pos+60:pos+60+size] == (work/name).read_bytes()
-              pos += 60 + size + size % 2
-          assert pos == len(raw) and len(raw) > 10000
-          with tarfile.open(work/'control.tar.gz','r:gz') as t:
-              assert b'Package: local.keybridge.socket.ble' in t.extractfile('./control').read()
+                          with f.open('rb') as h:t.addfile(i,h)
+                      else:t.addfile(i)
+          tar(work/'control.tar.gz',[(f,f.name) for f in sorted((root/'DEBIAN').iterdir())])
+          app=root/'Applications'/'KBAWDLProbe.app'
+          tar(work/'data.tar.gz',[(f,str(f.relative_to(root))) for f in [app]+sorted(app.rglob('*'))])
+          names=('debian-binary','control.tar.gz','data.tar.gz')
+          with out.open('wb') as f:
+              f.write(b'!<arch>\n')
+              for n in names:
+                  payload=(work/n).read_bytes()
+                  header=(f'{n + "/":<16}{0:<12}{0:<6}{0:<6}{0o100644:o}'.ljust(48)+f'{len(payload):<10}'+'\x60\n').encode('ascii')
+                  assert len(header)==60
+                  f.write(header);f.write(payload)
+                  if len(payload)%2:f.write(b'\n')
+          raw=out.read_bytes();pos=8
+          assert raw[:8]==b'!<arch>\n' and len(raw)>10000
+          for n in names:
+              h=raw[pos:pos+60];assert len(h)==60 and h[58:60]==b'\x60\n'
+              assert h[:16].decode('ascii').strip().rstrip('/')==n
+              size=int(h[48:58]);assert raw[pos+60:pos+60+size]==(work/n).read_bytes()
+              pos+=60+size+size%2
+          assert pos==len(raw)
           with tarfile.open(work/'data.tar.gz','r:gz') as t:
-              exe = t.extractfile('./Applications/KeyBridgeSocket.app/KeyBridgeSocket').read()
-              assert exe == (root/'Applications/KeyBridgeSocket.app/KeyBridgeSocket').read_bytes()
-              assert len(exe) > 10000
-              assert exe[:4] == bytes.fromhex('cffaedfe')
-          print(f'DEB verified: {out.name}, {len(raw)} bytes; all 3 members and app executable intact')
+              exe=t.extractfile('./Applications/KBAWDLProbe.app/KBAWDLProbe').read()
+              assert exe==(root/'Applications/KBAWDLProbe.app/KBAWDLProbe').read_bytes()
+              assert exe[:4]==bytes.fromhex('cffaedfe') and len(exe)>10000
+          with tarfile.open(work/'control.tar.gz','r:gz') as t:
+              assert b'Package: local.keybridge.awdlprobe' in t.extractfile('./control').read()
+          print('DEB verified:',out.name,len(raw),'bytes')
           PY
-          file "$CM_BUILD_DIR/output/KeyBridgeSocket-iPad-rootful.deb"
-          if command -v dpkg-deb >/dev/null; then
-            dpkg-deb --info "$CM_BUILD_DIR/output/KeyBridgeSocket-iPad-rootful.deb"
-            dpkg-deb --contents "$CM_BUILD_DIR/output/KeyBridgeSocket-iPad-rootful.deb"
-          fi
-          cp README_中文.md KeyBridge_VM_Socket5.lua "$CM_BUILD_DIR/output/"
-          cd ../KeyBridge_BLE_3.0
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("build-mac.sh")
-          t=p.read_text()
-          assert '$(uname -m)-apple-macos12.0' in t
-          p.write_text(t.replace('$(uname -m)-apple-macos12.0','arm64-apple-macos12.0'))
-          PY
-          bash build-mac.sh
-          xcrun lipo build/KeyBridgeBLEMac.app/Contents/MacOS/KeyBridgeBLEMac -verify_arch arm64
-          codesign --verify --strict build/KeyBridgeBLEMac.app
-          ditto -c -k --sequesterRsrc --keepParent build/KeyBridgeBLEMac.app "$CM_BUILD_DIR/output/KeyBridgeBLEMac.zip"
-          (cd "$CM_BUILD_DIR/output" && shasum -a 256 KeyBridgeSocketProxy *.deb *.lua *.zip > SHA256SUMS.txt)
-          cd "$CM_BUILD_DIR/output"
-          ditto -c -k --keepParent . "$CM_BUILD_DIR/KeyBridge-Socket-BLE-alpha5-3.zip"
+          (cd output && shasum -a 256 KBAWDLProbe* > SHA256SUMS.txt)
+          (cd output && ditto -c -k . "$CM_BUILD_DIR/KeyBridge-AWDL-Probe.zip")
           
     artifacts:
-      - KeyBridge-Socket-BLE-alpha5-3.zip
+      - KeyBridge-AWDL-Probe.zip
