@@ -6,12 +6,12 @@
 <key>CFBundleDisplayName</key><string>KB AWDL 测试</string>
 <key>CFBundleExecutable</key><string>KBAWDLProbe</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.4</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>MinimumOSVersion</key><string>14.0</string>
 <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
 <key>LSRequiresIPhoneOS</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>测试 iPad 与您自己的 Mac 之间的本地点对点 Wi-Fi 延迟。</string>
-<key>NSBonjourServices</key><array><string>_kbawdl._udp</string><string>_kbawdl._tcp</string></array>
+<key>NSBonjourServices</key><array><string>_kbawdl4._udp</string><string>_kbawdl4._tcp</string></array>
 <key>UILaunchScreen</key><dict/>
 </dict></plist>

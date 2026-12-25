@@ -17,14 +17,14 @@ func pctl(_ x: [Double], _ p: Double) -> String {
     guard !x.isEmpty else { return "-" }
     let v=x.sorted(); return String(format:"%.2f",v[min(v.count-1,Int(Double(v.count-1)*p))])
 }
-func parameters(_ tcp:Bool) -> NWParameters {
+func parameters(_ tcp:Bool, _ peer:Bool = true) -> NWParameters {
     let p:NWParameters
     if tcp {let opt=NWProtocolTCP.Options();opt.noDelay=true;p=NWParameters(tls:nil,tcp:opt)}
     else {p=NWParameters.udp}
-    p.includePeerToPeer=true
+    p.includePeerToPeer=peer
     return p
 }
-func serviceType(_ tcp:Bool)->String {tcp ? "_kbawdl._tcp":"_kbawdl._udp"}
+func serviceType(_ tcp:Bool)->String {tcp ? "_kbawdl4._tcp":"_kbawdl4._udp"}
 func label(_ tcp:Bool)->String {tcp ? "TCP":"UDP"}
 func packet(_ token:String,_ seq:Int)->Data {
     Data(("KBA2|"+token+"|"+String(format:"%04d",seq)).utf8)
@@ -61,11 +61,12 @@ final class Timing {
         last=t
     }
     func report(_ label:String)->String {
-        "\(label) Mac收到 \(seen.count)/1200；>20ms \(gaps)；>=100ms \(longGaps)；<3ms \(bursts)；最大间隔 \(String(format:"%.1f",maxGap))ms"
+        "\(label) iPad收到 \(seen.count)/1200；>20ms \(gaps)；>=100ms \(longGaps)；<3ms \(bursts)；最大间隔 \(String(format:"%.1f",maxGap))ms"
     }
 }
 final class Echo {
     let token:String
+    var stopped=false
     var listeners:[NWListener]=[]
     var clients:[ObjectIdentifier:NWConnection]=[:]
     var timings:[ObjectIdentifier:Timing]=[:]
@@ -78,19 +79,19 @@ final class Echo {
             l.service=NWListener.Service(name:name(token),type:serviceType(tcp),domain:"local.")
             l.stateUpdateHandler={state in
                 switch state{
-                case .ready:log("Mac \(label(tcp)) 监听已开启，端口 \(l.port?.rawValue ?? 0)")
-                case .failed(let e):log("Mac \(label(tcp)) 监听失败：\(e)");exit(1)
+                case .ready:log("iPad \(label(tcp)) 监听已开启，端口 \(l.port?.rawValue ?? 0)")
+                case .failed(let e):log("iPad \(label(tcp)) 监听失败：\(e)")
                 default:break
                 }
             }
             l.newConnectionHandler={[weak self] c in
-                guard let self=self,self.clients.count<8 else{c.cancel();return}
+                guard let self=self,!self.stopped,self.clients.count<8 else{c.cancel();return}
                 let id=ObjectIdentifier(c);self.clients[id]=c;self.timings[id]=Timing()
                 c.stateUpdateHandler={[weak self,weak c] state in
                     guard let self=self else{return}
                     switch state {
-                    case .ready:if let c=c{log("Mac \(label(tcp)) 新连接：\(pathNames(c))")}
-                    case .failed(let e):log("Mac \(label(tcp)) 连接失败：\(e)");self.close(id,tcp)
+                    case .ready:if let c=c{log("iPad \(label(tcp)) 新连接：\(pathNames(c))")}
+                    case .failed(let e):log("iPad \(label(tcp)) 连接失败：\(e)");self.close(id,tcp)
                     case .cancelled:self.close(id,tcp)
                     default:break
                     }
@@ -99,10 +100,14 @@ final class Echo {
             }
             l.start(queue:queue)
         }
-        queue.asyncAfter(deadline:.now()+240){[weak self] in
-            if let s=self {for (id,t) in s.timings {if s.authenticated.contains(id){log(t.report("剩余会话"))}}}
-            log("Mac 测试监听结束");exit(0)
-        }
+    }
+    func stop() {
+        guard !stopped else{return}
+        stopped=true
+        for l in listeners{l.cancel()}
+        for c in clients.values{c.cancel()}
+        listeners.removeAll();clients.removeAll();timings.removeAll();authenticated.removeAll()
+        log("iPad 监听停止")
     }
     func close(_ id:ObjectIdentifier,_ tcp:Bool) {
         if let t=timings.removeValue(forKey:id),authenticated.contains(id){log(t.report(label(tcp)))}
@@ -112,12 +117,12 @@ final class Echo {
         let id=ObjectIdentifier(c)
         readFrame(c,tcp){[weak self,weak c] d,complete,error in
             guard let self=self,let c=c,self.clients[id] != nil else{return}
-            if let error=error{log("Mac \(label(tcp)) 接收失败：\(error)");c.cancel();return}
+            if let error=error{log("iPad \(label(tcp)) 接收失败：\(error)");c.cancel();return}
             if let d=d {
                 if let n=decode(d,self.token){
-                    if self.authenticated.insert(id).inserted{log("Mac \(label(tcp)) 已收到认证测试包，路径 \(pathNames(c))")}
+                    if self.authenticated.insert(id).inserted{log("iPad \(label(tcp)) 已收到认证测试包，路径 \(pathNames(c))")}
                     if n != 9999{self.timings[id]?.add(n)}
-                    c.send(content:d,completion:.contentProcessed{e in if let e=e{log("Mac \(label(tcp)) 回执发送失败：\(e)")}})
+                    c.send(content:d,completion:.contentProcessed{e in if let e=e{log("iPad \(label(tcp)) 回执发送失败：\(e)")}})
                     if n==1199{queue.asyncAfter(deadline:.now()+1){[weak self] in if let t=self?.timings[id]{log(t.report(label(tcp)))}}}
                 }else if tcp{c.cancel();return}
             }
@@ -127,56 +132,58 @@ final class Echo {
     }
 }
 final class Channel {
-    let tcp:Bool
+    let tcp:Bool, peer:Bool
+    var tag:String { (peer ? "AWDL" : "局域网") + " " + label(tcp) }
     var token:String
     let done:()->Void
     var browser:NWBrowser?,conn:NWConnection?,timer:DispatchSourceTimer?
     var started=false,finished=false,handshake=false,tries=0,sent=0,errors=0
     var starts:[Int:UInt64]=[:],received=Set<Int>(),rtt:[Double]=[]
-    init(_ tcp:Bool,_ token:String,done:@escaping ()->Void){self.tcp=tcp;self.token=token;self.done=done}
+    init(_ tcp:Bool,_ peer:Bool,_ token:String,done:@escaping ()->Void){self.tcp=tcp;self.peer=peer;self.token=token;self.done=done}
     func start() {
-        log("正在搜索 \(label(tcp)) AWDL 服务…")
-        let b=NWBrowser(for:.bonjour(type:serviceType(tcp),domain:"local."),using:parameters(tcp))
+        log("正在搜索 \(tag) iPad 服务…")
+        let b=NWBrowser(for:.bonjour(type:serviceType(tcp),domain:"local."),using:parameters(tcp,peer))
         browser=b
         b.stateUpdateHandler={[weak self] state in
-            guard let self=self,!self.finished else{return}
-            switch state{case .failed(let e):self.finish("搜索失败：\(e)");case .waiting(let e):log("\(label(self.tcp)) 等待：\(e)");default:break}
+            guard let self=self,!self.finished,self.conn==nil else{return}
+            switch state{case .failed(let e):self.finish("搜索失败：\(e)");case .waiting(let e):log("\(self.tag) 等待：\(e)");default:break}
         }
-        b.browseResultsChangedHandler={[weak self] results,_ in
+        b.browseResultsChangedHandler={[weak self,weak b] results,_ in
             guard let self=self,self.conn==nil,!self.finished else{return}
             // This is a synthetic echo probe, not an input authorization service.
             // A random session nonce in the Bonjour name identifies the matching two listeners automatically.
             let matches=results.compactMap { result -> (String,String,String,NWInterface,String)? in
                 guard case let .service(n,t,d,_)=result.endpoint,let nonce=probeNonce(n),
                       (self.token.isEmpty || self.token==nonce),
-                      let awdl=result.interfaces.first(where:{$0.name=="awdl0"}) else{return nil}
-                return (n,t,d,awdl,nonce)
+                      let intf=result.interfaces.first(where:{ self.peer ? $0.name=="awdl0" : ($0.name != "awdl0" && ($0.type == .wifi || $0.type == .wiredEthernet)) }) else{return nil}
+                return (n,t,d,intf,nonce)
             }
             if Set(matches.map{$0.4}).count>1 {
-                self.finish("找到多个测试Mac，请只保留一个测试程序运行");return
+                self.finish("找到多个测试 iPad，请只保留一台运行");return
             }
-            guard let (n,t,d,awdl,nonce)=matches.first else{return}
+            guard let (n,t,d,intf,nonce)=matches.first else{return}
             self.token=nonce
-            log("\(label(self.tcp)) 自动发现Mac，路径 awdl0")
-            let p=parameters(self.tcp);p.requiredInterface=awdl
-            self.connect(NWConnection(to:.service(name:n,type:t,domain:d,interface:awdl),using:p))
+            log("\(self.tag) 自动发现 iPad，接口 \(intf.name)")
+            let p=parameters(self.tcp,self.peer);p.requiredInterface=intf
+            b?.cancel();self.browser=nil
+            self.connect(NWConnection(to:.service(name:n,type:t,domain:d,interface:intf),using:p),expected:intf.name)
         }
         b.start(queue:queue)
-        queue.asyncAfter(deadline:.now()+35){[weak self] in if let s=self,!s.started,!s.finished{s.finish("35秒内未建立AWDL路径")}}
+        queue.asyncAfter(deadline:.now()+25){[weak self] in if let s=self,!s.started,!s.finished{s.finish("25秒内未建立路径")}}
     }
-    func connect(_ c:NWConnection) {
+    func connect(_ c:NWConnection,expected:String) {
         conn=c
         c.stateUpdateHandler={[weak self,weak c] state in
             guard let self=self,let c=c,!self.finished else{return}
             switch state {
             case .ready:
                 guard !self.started else{return}
-                guard c.currentPath?.availableInterfaces.contains(where:{$0.name=="awdl0"})==true else{self.finish("无法验证awdl0路径");return}
+                guard c.currentPath?.availableInterfaces.contains(where:{$0.name==expected})==true else{self.finish("无法验证接口 \(expected)");return}
                 self.started=true
-                log("\(label(self.tcp)) 路径 \(pathNames(c))，等待真实回执（保留发现连接）")
+                log("\(self.tag) 路径 \(pathNames(c))，等待真实回执")
                 self.receive(c);self.hello(c)
             case .failed(let e):self.finish("连接失败：\(e)")
-            case .waiting(let e):log("\(label(self.tcp)) 连接等待：\(e)")
+            case .waiting(let e):log("\(self.tag) 连接等待：\(e)")
             default:break
             }
         }
@@ -191,7 +198,7 @@ final class Channel {
     func sendPacket(_ c:NWConnection,_ seq:Int) {
         c.send(content:packet(token,seq),completion:.contentProcessed{[weak self] e in
             guard let s=self,!s.finished,let e=e else{return};s.errors+=1
-            if s.errors<=3{log("\(label(s.tcp)) 发送错误：\(e)")}
+            if s.errors<=3{log("\(s.tag) 发送错误：\(e)")}
         })
     }
     func receive(_ c:NWConnection) {
@@ -200,7 +207,7 @@ final class Channel {
             if let e=error{s.finish("接收失败：\(e)");return}
             if let d=d,let seq=decode(d,s.token){
                 if seq==9999,!s.handshake{
-                    s.handshake=true;log("\(label(s.tcp)) 真实握手成功，开始120Hz测试")
+                    s.handshake=true;log("\(s.tag) 真实握手成功，开始120Hz测试")
                     s.sendTest(c)
                 }else if let start=s.starts[seq],s.received.insert(seq).inserted{s.rtt.append(ms(start,now()))}
             }
@@ -223,30 +230,32 @@ final class Channel {
     func finish(_ reason:String?=nil) {
         guard !finished else{return}
         finished=true;timer?.cancel();timer=nil
-        if let r=reason{log("\(label(tcp)) \(r)")}
-        log("\(label(tcp)) 握手 \(handshake ? "成功":"失败")；发送 \(sent)；回执 \(received.count)；发送错误 \(errors)；RTT p50/p95/p99 \(pctl(rtt,0.5))/\(pctl(rtt,0.95))/\(pctl(rtt,0.99))ms")
-        // Keep the TCP connection/discovery alive while testing UDP. Probe closes both at the end.
-        done()
+        if let r=reason{log("\(tag) \(r)")}
+        log("\(tag) 握手 \(handshake ? "成功":"失败")；发送 \(sent)；回执 \(received.count)；发送错误 \(errors)；RTT p50/p95/p99 \(pctl(rtt,0.5))/\(pctl(rtt,0.95))/\(pctl(rtt,0.99))ms")
+        browser?.cancel();conn?.cancel();done()
     }
     func close(){finished=true;timer?.cancel();timer=nil;browser?.cancel();conn?.cancel()}
 }
 final class Probe {
-    let token:String,completion:()->Void
-    var first:Channel?,second:Channel?,finished=false
-    init(_ t:String,completion:@escaping ()->Void){token=t;self.completion=completion}
-    func start(){
-        let t=Channel(true,token){[weak self] in self?.next()}
-        first=t;t.start()
-    }
+    let completion:()->Void
+    var channels:[Channel]=[],finished=false
+    var token=""
+    let modes:[(Bool,Bool)]=[(true,true),(false,true),(true,false),(false,false)]
+    init(completion:@escaping ()->Void){self.completion=completion}
+    func start(){next()}
     func next(){
         guard !finished else{return}
-        let u=Channel(false,first?.token ?? token){[weak self] in self?.stop()}
-        second=u;u.start()
+        if let previous=channels.last,!previous.token.isEmpty{token=previous.token}
+        if channels.count==modes.count{stop();return}
+        let (tcp,peer)=modes[channels.count]
+        let c=Channel(tcp,peer,token){[weak self] in self?.next()}
+        channels.append(c);c.start()
     }
     func stop(){
         guard !finished else{return}
-        finished=true;first?.close();second?.close()
-        log("双通道测试结束");completion()
+        finished=true;for c in channels{c.close()}
+        for c in channels{log("汇总 \(c.tag): 握手 \(c.handshake ? "成功":"失败")，回执 \(c.received.count)/\(c.sent)，RTT p95 \(pctl(c.rtt,0.95)) ms")}
+        log("四通道测试结束");completion()
     }
 }
 #if os(macOS)
@@ -261,16 +270,10 @@ if args == ["--selftest"] {
     precondition(probeNonce(name(t))==t && probeNonce("KB-AWDL-invalid")==nil)
     log("Synthetic frame test passed");return
 }
-if args == ["listen"] {
-    let token=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
-    log("AWDL 0.3 自动发现测试启动；iPad 点击开始即可，无需输入码。")
-    let e=Echo(token)
-    do{try e.start();withExtendedLifetime(e){dispatchMain()}}catch{log("启动失败：\(error)");exit(1)}
-} else if args.count==2,args[0]=="probe",tokenValid(args[1]) {
-    let p=Probe(args[1],completion:{exit(0)});p.start();withExtendedLifetime(p){dispatchMain()}
-} else {
-    log("用法：KBAWDLProbe listen | probe <一次性测试码>");exit(2)
-}
+if args == ["listen"] || args == ["probe"] {
+    log("AWDL 0.4 反向连接：Mac 主动连接 iPad，另测局域网对照。")
+    let p=Probe(completion:{exit(0)});p.start();withExtendedLifetime(p){dispatchMain()}
+} else {log("用法：KBAWDLProbe probe");exit(2)}
 
     }
 }
@@ -278,14 +281,15 @@ if args == ["listen"] {
 final class ViewController:UIViewController {
         let output=UITextView()
     let startButton=UIButton(type:.system), stopButton=UIButton(type:.system), copyButton=UIButton(type:.system)
-    var probe:Probe?
+    var server:Echo?
+    var previousIdle=false
     override func viewDidLoad(){
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        let title=UILabel();title.text="KeyBridge AWDL 测试 0.3";title.font = .boldSystemFont(ofSize:25)
+        let title=UILabel();title.text="KeyBridge AWDL 反向连接 0.4";title.font = .boldSystemFont(ofSize:25)
         let subtitle=UILabel();subtitle.numberOfLines=0
-        subtitle.text="只发送合成坐标测试包。不会修改现有 KeyBridge、越狱、Wi-Fi 或虚拟机。请先启动实体 Mac 监听，直接点击开始，无需配对码。"
-        startButton.setTitle("开始 TCP＋UDP 验证",for:.normal)
+        subtitle.text="只发送合成坐标测试包。不会修改现有 KeyBridge、越狱、Wi-Fi 或虚拟机。先在 iPad 点击开启监听，再在实体 Mac 开始测试。不要锁屏或切换应用；无需配对码。"
+        startButton.setTitle("开启 iPad 监听",for:.normal)
         stopButton.setTitle("停止",for:.normal);stopButton.isEnabled=false
         copyButton.setTitle("复制结果",for:.normal)
         startButton.addTarget(self,action:#selector(startProbe),for:.touchUpInside)
@@ -305,12 +309,15 @@ final class ViewController:UIViewController {
         }
     }
     @objc func startProbe(){
-        view.endEditing(true);output.text="准备双通道 AWDL 测试…\n"
+        view.endEditing(true);output.text="准备 iPad 监听…\n"
         startButton.isEnabled=false;stopButton.isEnabled=true
-        let p=Probe(""){[weak self] in DispatchQueue.main.async{self?.probe=nil;self?.startButton.isEnabled=true;self?.stopButton.isEnabled=false}}
-        probe=p;queue.async{p.start()}
+        let token=UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
+        let e=Echo(token);server=e
+        previousIdle=UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled=true
+        queue.async{[weak self] in do{try e.start();log("现在可在实体 Mac 开始测试")}catch{log("监听启动失败：\(error)");e.stop();DispatchQueue.main.async{if let self=self{UIApplication.shared.isIdleTimerDisabled=self.previousIdle};self?.server=nil;self?.startButton.isEnabled=true;self?.stopButton.isEnabled=false}}}
     }
-    @objc func stopProbe(){guard let p=probe else{return};queue.async{p.stop()}}
+    @objc func stopProbe(){guard let e=server else{return};server=nil;UIApplication.shared.isIdleTimerDisabled=previousIdle;queue.async{e.stop()};startButton.isEnabled=true;stopButton.isEnabled=false}
     @objc func copyResult(){UIPasteboard.general.string=output.text}
 }
 @UIApplicationMain

@@ -34,7 +34,7 @@ jobs:
           cat > package/DEBIAN/control <<'CONTROL'
           Package: local.keybridge.awdlprobe
           Name: KeyBridge AWDL Probe
-          Version: 0.3
+          Version: 0.4
           Architecture: iphoneos-arm
           Description: Standalone AWDL connectivity and timing test. No keyboard or mouse access.
           Maintainer: KeyBridge local
@@ -98,7 +98,7 @@ jobs:
           (cd output && shasum -a 256 KBAWDLProbe* > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: KeyBridge-AWDL-Probe-v03
+          name: KeyBridge-AWDL-Probe-v04
           path: AWDLProbe/output/
           retention-days: 7
           if-no-files-found: error
