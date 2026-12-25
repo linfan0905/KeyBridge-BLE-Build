@@ -358,26 +358,64 @@ final class NativeMacMux{
 final class Relay {
     let p:Ports
     let service="KBBridge-"+UUID().uuidString.lowercased()
-    var listeners:[NWListener]=[],peers:[Bool:Framed]=[:],up:[Bool:Datagram]=[:],pending:[Bool:Data]=[:]
+    var listeners:[Int:NWListener]=[:],retryCounts:[Int:Int]=[:],peers:[Bool:Framed]=[:],up:[Bool:Datagram]=[:],pending:[Bool:Data]=[:]
+    var recoveryTest:DispatchSourceSignal?
     var timer:DispatchSourceTimer?
     var nativeHost:NativeHostMux?
     let nativePair:SymmetricKey?
     init(_ p:Ports,_ pair:SymmetricKey?=nil){self.p=p;nativePair=pair}
     func start() throws {
-        for mac in [false,true]{
-            for datagram in [false,true]{
-                let pt=mac ? (datagram ? p.relayMacUDP:p.relayMacTCP):(datagram ? p.relayGuestUDP:p.relayGuestTCP)
-                let l=try listener(pt,datagram,mac && !p.test,p.test ? "127.0.0.1":nil)
-                if mac && !p.test{l.service=NWListener.Service(name:service,type:datagram ? "_kbbridge1._udp":"_kbbridge1._tcp",domain:"local.")}
-                listeners.append(l)
-                l.stateUpdateHandler={s in switch s{case .ready:log("iPad \(mac ? "AWDL":"VM") \(datagram ? "UDP":"TCP") ready port \(l.port?.rawValue ?? 0)");case .failed(let e):log("Listener failed: \(e)");exit(1);default:break}}
-                l.newConnectionHandler={[weak self] c in if datagram{self?.acceptUDP(c,mac)}else{self?.acceptTCP(c,mac)}}
-                l.start(queue:q)
-            }
+        for i in 0..<4{startListener(i)}
+        if p.test {
+            signal(SIGUSR1,SIG_IGN)
+            let t=DispatchSource.makeSignalSource(signal:SIGUSR1,queue:q);recoveryTest=t
+            t.setEventHandler{[weak self] in
+                guard let x=self,let l=x.listeners[2] else{return}
+                x.recoverListener(2,l,"synthetic listener failure")
+            };t.resume()
         }
         if let k=nativePair{do{let h=NativeHostMux(k,p.test);h.output={[weak self] d in self?.up[true]?.send(d)};try h.start();nativeHost=h}catch{log("Native side unavailable; existing relay remains: \(error)")}}
         let t=DispatchSource.makeTimerSource(queue:q);timer=t;t.schedule(deadline:.now()+1,repeating:1)
         t.setEventHandler{[weak self] in guard let x=self else{return};x.nativeHost?.maintain();for d in Array(x.up.values){if tick()-d.last>8{d.close()}}};t.resume()
+    }
+    // An NWListener's Bonjour registration may fail independently of established TCP/UDP connections.
+    // Recover only that listening socket, retaining accepted peers and the native authentication state.
+    func label(_ i:Int)->String{"iPad "+(i>=2 ? "AWDL":"VM")+" "+(i%2==1 ? "UDP":"TCP")}
+    func retryListener(_ i:Int){
+        let count=(retryCounts[i] ?? 0)+1;retryCounts[i]=count
+        let delay=min(8.0,0.5*pow(2.0,Double(min(count-1,4))))
+        q.asyncAfter(deadline:.now()+delay){[weak self] in
+            guard let x=self,x.listeners[i]==nil else{return};x.startListener(i)
+        }
+    }
+    func recoverListener(_ i:Int,_ l:NWListener,_ reason:String){
+        guard listeners[i]===l else{return}
+        log("\(label(i)) listener failed: \(reason); rebuilding only this listener")
+        listeners.removeValue(forKey:i);l.stateUpdateHandler=nil;l.newConnectionHandler=nil;l.cancel()
+        retryListener(i)
+    }
+    func startListener(_ i:Int){
+        guard listeners[i]==nil else{return}
+        let mac=i>=2,datagram=i%2==1
+        let pt=mac ? (datagram ? p.relayMacUDP:p.relayMacTCP):(datagram ? p.relayGuestUDP:p.relayGuestTCP)
+        do{
+            let l=try listener(pt,datagram,mac && !p.test,p.test ? "127.0.0.1":nil)
+            if mac && !p.test{l.service=NWListener.Service(name:service,type:datagram ? "_kbbridge1._udp":"_kbbridge1._tcp",domain:"local.")}
+            listeners[i]=l
+            l.stateUpdateHandler={[weak self,weak l] s in
+                guard let x=self,let l=l,x.listeners[i]===l else{return}
+                switch s{
+                case .ready:x.retryCounts[i]=0;log("\(x.label(i)) ready port \(l.port?.rawValue ?? 0)")
+                case .failed(let e):x.recoverListener(i,l,String(describing:e))
+                case .cancelled:x.recoverListener(i,l,"cancelled")
+                default:break}
+            }
+            l.newConnectionHandler={[weak self,weak l] c in
+                guard let x=self,let l=l,x.listeners[i]===l else{c.cancel();return}
+                if datagram{x.acceptUDP(c,mac)}else{x.acceptTCP(c,mac)}
+            }
+            l.start(queue:q)
+        }catch{log("\(label(i)) listener creation failed: \(error); retrying");retryListener(i)}
     }
     func acceptTCP(_ c:NWConnection,_ mac:Bool){
         if peers[mac] != nil{log("Relay TCP duplicate \(mac)");c.cancel();return}
@@ -505,7 +543,7 @@ final class Endpoint {
     static func main(){
         let a=Array(CommandLine.arguments.dropFirst())
         do{
-            if a==["--version"]{log("KeyBridge unified AWDL relay 1.1");return}
+            if a==["--version"]{log("KeyBridge unified AWDL relay 1.1.1");return}
             if a.first=="--relay" || a.first=="--relay-test" {
                 let test=a.first=="--relay-test";let kp=a.count>1 ? a[1] : "/usr/local/share/keybridge-native/key.bin"
                 let r=Relay(test ? .testRelay : Ports(),nativeKey(kp));try r.start();withExtendedLifetime(r){dispatchMain()}

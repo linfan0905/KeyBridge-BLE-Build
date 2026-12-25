@@ -1,4 +1,4 @@
-import os, socket, socketserver, subprocess, threading, time, tempfile, pathlib, sys, queue, struct, hmac, hashlib
+import os, socket, socketserver, subprocess, threading, time, tempfile, pathlib, sys, queue, struct, hmac, hashlib, signal
 native_q=queue.Queue()
 class TCP(socketserver.BaseRequestHandler):
     def handle(self):
@@ -90,10 +90,24 @@ with tempfile.TemporaryDirectory() as t:
             print('Native OFF safety passed')
         finally:ctrl.close();raw.close()
     try:
-        launch('--relay-test',nk)
+        relay=launch('--relay-test',nk)
         m=launch('--mac-test',secret,nk);g=launch('--guest-test',secret)
         tcp_test();tcp_test();udp_test();native_test()
         print('Authenticated TCP multiplexer and UDP passed')
+        with socket.create_connection(('127.0.0.1',19775),2) as c:
+            c.settimeout(3)
+            c.sendall(b'before-listener-failure');assert c.recv(100)==b'before-listener-failure'
+            os.kill(relay.pid,signal.SIGUSR1)
+            end=time.monotonic()+8
+            while time.monotonic()<end:
+                logs=(t/'relay-test0.log').read_text()
+                if 'synthetic listener failure' in logs and logs.count('iPad AWDL TCP ready port')>=2:break
+                time.sleep(.1)
+            else:raise AssertionError('Listener recovery not observed')
+            assert relay.poll() is None
+            c.sendall(b'after-listener-recovery');assert c.recv(100)==b'after-listener-recovery'
+            print('Listener failure recovered without dropping existing authenticated TCP')
+        udp_test();native_test()
         m.terminate();m.wait(timeout=4)
         time.sleep(1)
         launch('--mac-test',secret,nk)
