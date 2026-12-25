@@ -1,0 +1,85 @@
+name: KeyBridge AWDL background relay
+on:
+  push:
+    branches: ['awdl-relay-20261225']
+    paths: ['AWDLRelay/**', '.github/workflows/awdl-relay.yml']
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-26-intel
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and exercise encrypted TCP and UDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd AWDLRelay
+          mkdir -p out
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Relay.swift -o /tmp/KBAWDLRelay-ci
+          python3 test.py /tmp/KBAWDLRelay-ci
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Relay.swift -o out/KBAWDLRelay
+          codesign --force --sign - --timestamp=none out/KBAWDLRelay
+          codesign --verify --strict out/KBAWDLRelay
+          xcrun lipo out/KBAWDLRelay -verify_arch arm64
+          mkdir -p package/usr/local/libexec package/Library/LaunchDaemons package/DEBIAN
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Relay.swift -o package/usr/local/libexec/keybridge-awdl-relay
+          codesign --force --sign - --timestamp=none package/usr/local/libexec/keybridge-awdl-relay
+          codesign --verify --strict package/usr/local/libexec/keybridge-awdl-relay
+          xcrun lipo package/usr/local/libexec/keybridge-awdl-relay -verify_arch arm64
+          cat > package/Library/LaunchDaemons/local.keybridge.awdl-relay.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>Label</key><string>local.keybridge.awdl-relay</string>
+          <key>ProgramArguments</key><array><string>/usr/local/libexec/keybridge-awdl-relay</string><string>--relay</string></array>
+          <key>UserName</key><string>mobile</string>
+          <key>RunAtLoad</key><true/>
+          <key>KeepAlive</key><true/>
+          <key>ThrottleInterval</key><integer>30</integer>
+          <key>StandardOutPath</key><string>/var/log/keybridge-awdl-relay.log</string>
+          <key>StandardErrorPath</key><string>/var/log/keybridge-awdl-relay.log</string>
+          </dict></plist>
+          PLIST
+          plutil -lint package/Library/LaunchDaemons/local.keybridge.awdl-relay.plist
+          cat > package/DEBIAN/control <<'CONTROL'
+          Package: local.keybridge.awdl-relay
+          Name: KeyBridge AWDL Background Relay
+          Version: 1.0
+          Architecture: iphoneos-arm
+          Description: Background relay for authenticated encrypted KeyBridge data. No access to input events or private keys.
+          Maintainer: KeyBridge local
+          Section: Utilities
+          CONTROL
+          cat > package/DEBIAN/postinst <<'POST'
+          #!/bin/sh
+          set -e
+          L=local.keybridge.awdl-relay
+          P=/Library/LaunchDaemons/$L.plist
+          chmod 755 /usr/local/libexec/keybridge-awdl-relay
+          chmod 644 "$P"
+          launchctl bootout system/$L >/dev/null 2>&1 || true
+          if launchctl bootstrap system "$P"; then
+            echo "AWDL background relay installed."
+          elif launchctl print system/$L >/dev/null 2>&1; then
+            echo "AWDL background relay already loaded."
+          else
+            echo "Could not start AWDL relay; original KeyBridge is untouched." >&2
+            exit 1
+          fi
+          POST
+          cat > package/DEBIAN/prerm <<'POST'
+          #!/bin/sh
+          launchctl bootout system/local.keybridge.awdl-relay >/dev/null 2>&1 || true
+          exit 0
+          POST
+          chmod 755 package/DEBIAN/postinst package/DEBIAN/prerm
+          python3 pack.py
+          (cd out && shasum -a 256 KBAWDL* > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeyBridge-AWDL-Relay-v1
+          path: AWDLRelay/out/
+          retention-days: 7
+          if-no-files-found: error
