@@ -1,13 +1,13 @@
 name: KeyBridge Mac low latency
 on:
   push:
-    branches: ['direct-ble-low-latency-arm-20261226']
+    branches: ['direct-ble-low-latency-macos15-20261226']
     paths: ['BLELowLatency/**','.github/workflows/ble-low-latency.yml']
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -22,7 +22,7 @@ jobs:
           mac={'CFBundlePackageType':'APPL','CFBundleVersion':'3','CFBundleShortVersionString':'1.2','NSBluetoothAlwaysUsageDescription':'KeyBridge connects only to your previously paired computer for mouse and keyboard control.','CFBundleIdentifier':'local.keybridge.directble.mac','CFBundleName':'KeyBridge Direct BLE Mac','CFBundleExecutable':'KeyBridgeDirectBLEMac','LSMinimumSystemVersion':'12.0','LSUIElement':True}
           with open('output/KeyBridgeDirectBLEMac.app/Contents/Info.plist','wb') as f:plistlib.dump(mac,f)
           PY
-          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Core.swift BLE.swift Main.swift -o /tmp/KBLowTest
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Core.swift BLE.swift Main.swift -o /tmp/KBLowTest
           /tmp/KBLowTest --codec-test
           xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Core.swift BLE.swift Main.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PWD/output/KeyBridgeDirectBLEMac.app/Contents/Info.plist" -o output/KeyBridgeDirectBLEMac.app/Contents/MacOS/KeyBridgeDirectBLEMac
           codesign --force --sign - --timestamp=none output/KeyBridgeDirectBLEMac.app
