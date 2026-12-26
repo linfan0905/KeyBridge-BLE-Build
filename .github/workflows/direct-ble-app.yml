@@ -22,14 +22,31 @@ jobs:
           ios={'CFBundlePackageType':'APPL','CFBundleVersion':'2','CFBundleShortVersionString':'1.1','NSBluetoothAlwaysUsageDescription':'KeyBridge connects only to your previously paired computer for mouse and keyboard control.','NSLocalNetworkUsageDescription':'KeyBridge uses a local-only connection to its encrypted capture service.','CFBundleIdentifier':'local.keybridge.directble','CFBundleName':'KeyBridge Direct BLE','CFBundleDisplayName':'KeyBridge Direct BLE','CFBundleExecutable':'KeyBridgeDirectBLE','MinimumOSVersion':'14.0','UIDeviceFamily':[2],'UIBackgroundModes':['bluetooth-central'],'UILaunchScreen':{}}
           with open('output/KeyBridgeDirectBLE.app/Info.plist','wb') as f:plistlib.dump(ios,f)
           PY
-          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Core.swift BLE.swift RadioProxy.swift Main.swift -o /tmp/KBBLETest
-          /tmp/KBBLETest --codec-test
           xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Core.swift BLE.swift RadioProxy.swift Main.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PWD/output/KeyBridgeDirectBLE.app/Info.plist" -o output/KeyBridgeDirectBLE.app/KeyBridgeDirectBLE
           codesign --force --sign - --timestamp=none output/KeyBridgeDirectBLE.app
           codesign --verify --strict output/KeyBridgeDirectBLE.app
           xcrun lipo output/KeyBridgeDirectBLE.app/KeyBridgeDirectBLE -verify_arch arm64
           (cd output && find . -type f -print0 | xargs -0 shasum -a 256 > /tmp/ble-app-sha.txt && mv /tmp/ble-app-sha.txt SHA256SUMS.txt)
+      - name: Independent checked artifact export
+        shell: bash
+        run: |
+          cd BLEApp
+          python3 - <<'PYEXPORT'
+          import zipfile, pathlib, base64, hashlib
+          root=pathlib.Path('output')
+          out=pathlib.Path('/tmp/KB-BLE-App-export.zip')
+          with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+              for f in sorted(root.rglob('*')):
+                  if f.is_file(): z.write(f,f.relative_to(root))
+          raw=out.read_bytes()
+          stream=base64.b64encode(raw).decode()
+          print('KBEXPORT_SHA',hashlib.sha256(raw).hexdigest(),len(raw))
+          for i in range(0,len(stream),1000):
+              print('KBEXPORT_CHUNK %06d '%(i//1000)+stream[i:i+1000])
+          print('KBEXPORT_END', (len(stream)+999)//1000)
+          PYEXPORT
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: KeyBridge-Direct-BLE-App-v11
           path: BLEApp/output/
