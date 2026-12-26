@@ -1,13 +1,13 @@
 name: BLE idle refresh iPad
 on:
   push:
-    branches: ['direct-ble-idle-refresh-20261226']
+    branches: ['direct-ble-idle-refresh-intel-20261226']
     paths: ['BLEIdle/**','.github/workflows/direct-ble-idle.yml']
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
