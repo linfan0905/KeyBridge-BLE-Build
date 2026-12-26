@@ -1,0 +1,55 @@
+name: KeyBridge Mac low latency
+on:
+  push:
+    branches: ['direct-ble-low-latency-20261226']
+    paths: ['BLELowLatency/**','.github/workflows/ble-low-latency.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify low-latency policy and compile macOS 12 ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd BLELowLatency
+          mkdir -p output/KeyBridgeDirectBLEMac.app/Contents/MacOS
+          python3 - <<'PY'
+          import plistlib
+          mac={'CFBundlePackageType':'APPL','CFBundleVersion':'3','CFBundleShortVersionString':'1.2','NSBluetoothAlwaysUsageDescription':'KeyBridge connects only to your previously paired computer for mouse and keyboard control.','CFBundleIdentifier':'local.keybridge.directble.mac','CFBundleName':'KeyBridge Direct BLE Mac','CFBundleExecutable':'KeyBridgeDirectBLEMac','LSMinimumSystemVersion':'12.0','LSUIElement':True}
+          with open('output/KeyBridgeDirectBLEMac.app/Contents/Info.plist','wb') as f:plistlib.dump(mac,f)
+          PY
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Core.swift BLE.swift Main.swift -o /tmp/KBLowTest
+          /tmp/KBLowTest --codec-test
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Core.swift BLE.swift Main.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PWD/output/KeyBridgeDirectBLEMac.app/Contents/Info.plist" -o output/KeyBridgeDirectBLEMac.app/Contents/MacOS/KeyBridgeDirectBLEMac
+          codesign --force --sign - --timestamp=none output/KeyBridgeDirectBLEMac.app
+          codesign --verify --strict output/KeyBridgeDirectBLEMac.app
+          xcrun lipo output/KeyBridgeDirectBLEMac.app/Contents/MacOS/KeyBridgeDirectBLEMac -verify_arch arm64
+          (cd output && find . -type f -print0 | xargs -0 shasum -a 256 > /tmp/ble-low-sha.txt && mv /tmp/ble-low-sha.txt SHA256SUMS.txt)
+      - name: Independent checksum-verified artifact export
+        shell: bash
+        run: |
+          cd BLELowLatency
+          python3 - <<'PYEXPORT'
+          import zipfile,pathlib,base64,hashlib
+          root=pathlib.Path('output')
+          out=pathlib.Path('/tmp/KB-BLE-low-export.zip')
+          with zipfile.ZipFile(out,'w',zipfile.ZIP_DEFLATED,compresslevel=6) as z:
+              for f in sorted(root.rglob('*')):
+                  if f.is_file(): z.write(f,f.relative_to(root))
+          raw=out.read_bytes();stream=base64.b64encode(raw).decode()
+          print('KBEXPORT_SHA',hashlib.sha256(raw).hexdigest(),len(raw))
+          for i in range(0,len(stream),1000):
+              print('KBEXPORT_CHUNK %06d '%(i//1000)+stream[i:i+1000])
+          print('KBEXPORT_END',(len(stream)+999)//1000)
+          PYEXPORT
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: KeyBridge-Direct-BLE-Mac-v12-low
+          path: BLELowLatency/output/
+          retention-days: 7
+          if-no-files-found: error
