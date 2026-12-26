@@ -1,0 +1,36 @@
+name: KeyBridge resilient reconnect
+on:
+  push:
+    branches: ['resilient-reconnect-20261226']
+    paths: ['Resilient/**','.github/workflows/resilient-reconnect.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test old guest plus independent native pointer reconnect
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd Resilient
+          mkdir -p output
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 ../UnifiedAWDL/Relay.swift -o /tmp/KBOriginal-ci
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -Onone -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target x86_64-apple-macos12.0 Relay.swift -o /tmp/KBResilient-ci
+          python3 test.py /tmp/KBResilient-ci /tmp/KBOriginal-ci
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Relay.swift -o output/keybridge-awdl-relay
+          xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk macosx --show-sdk-path)" -target arm64-apple-macos12.0 Relay.swift -o output/KBAWDLRelay
+          for f in output/keybridge-awdl-relay output/KBAWDLRelay; do
+            codesign --force --sign - --timestamp=none "$f"
+            codesign --verify --strict "$f"
+            xcrun lipo "$f" -verify_arch arm64
+          done
+          (cd output && shasum -a 256 keybridge-awdl-relay KBAWDLRelay > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeyBridge-Resilient-v14
+          path: Resilient/output/
+          retention-days: 7
+          if-no-files-found: error
