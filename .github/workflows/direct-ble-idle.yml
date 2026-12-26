@@ -1,13 +1,13 @@
-name: BLE app-authorized iPad radio
+name: BLE idle refresh iPad
 on:
   push:
-    branches: ['direct-ble-app-radio-20261226']
-    paths: ['BLEApp/**','.github/workflows/direct-ble-app.yml']
+    branches: ['direct-ble-idle-refresh-20261226']
+    paths: ['BLEIdle/**','.github/workflows/direct-ble-idle.yml']
 permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-15
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -15,14 +15,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd BLEApp
+          cd BLEIdle
           mkdir -p output/KeyBridgeDirectBLE.app
+          swiftc -parse-as-library RefreshPolicy.swift RefreshPolicyTest.swift -o /tmp/KBSafeRefreshTest
+          /tmp/KBSafeRefreshTest
           python3 - <<'PY'
           import plistlib
-          ios={'CFBundlePackageType':'APPL','CFBundleVersion':'2','CFBundleShortVersionString':'1.1','NSBluetoothAlwaysUsageDescription':'KeyBridge connects only to your previously paired computer for mouse and keyboard control.','NSLocalNetworkUsageDescription':'KeyBridge uses a local-only connection to its encrypted capture service.','CFBundleIdentifier':'local.keybridge.directble','CFBundleName':'KeyBridge Direct BLE','CFBundleDisplayName':'KeyBridge Direct BLE','CFBundleExecutable':'KeyBridgeDirectBLE','MinimumOSVersion':'14.0','UIDeviceFamily':[2],'UIBackgroundModes':['bluetooth-central'],'UILaunchScreen':{}}
+          ios={'CFBundlePackageType':'APPL','CFBundleVersion':'3','CFBundleShortVersionString':'1.2','NSBluetoothAlwaysUsageDescription':'KeyBridge connects only to your previously paired computer for mouse and keyboard control.','NSLocalNetworkUsageDescription':'KeyBridge uses a local-only connection to its encrypted capture service.','CFBundleIdentifier':'local.keybridge.directble','CFBundleName':'KeyBridge Direct BLE','CFBundleDisplayName':'KeyBridge Direct BLE','CFBundleExecutable':'KeyBridgeDirectBLE','MinimumOSVersion':'14.0','UIDeviceFamily':[2],'UIBackgroundModes':['bluetooth-central'],'UILaunchScreen':{}}
           with open('output/KeyBridgeDirectBLE.app/Info.plist','wb') as f:plistlib.dump(ios,f)
           PY
-          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Core.swift BLE.swift RadioProxy.swift Main.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PWD/output/KeyBridgeDirectBLE.app/Info.plist" -o output/KeyBridgeDirectBLE.app/KeyBridgeDirectBLE
+          xcrun --sdk iphoneos swiftc -parse-as-library -swift-version 5 -O -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -target arm64-apple-ios14.0 Core.swift BLE.swift RadioProxy.swift RefreshPolicy.swift Main.swift -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$PWD/output/KeyBridgeDirectBLE.app/Info.plist" -o output/KeyBridgeDirectBLE.app/KeyBridgeDirectBLE
           codesign --force --sign - --timestamp=none output/KeyBridgeDirectBLE.app
           codesign --verify --strict output/KeyBridgeDirectBLE.app
           xcrun lipo output/KeyBridgeDirectBLE.app/KeyBridgeDirectBLE -verify_arch arm64
@@ -30,7 +32,7 @@ jobs:
       - name: Independent checked artifact export
         shell: bash
         run: |
-          cd BLEApp
+          cd BLEIdle
           python3 - <<'PYEXPORT'
           import zipfile, pathlib, base64, hashlib
           root=pathlib.Path('output')
@@ -48,7 +50,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: KeyBridge-Direct-BLE-App-v11
-          path: BLEApp/output/
+          name: KeyBridge-Direct-BLE-iPad-v12-refresh
+          path: BLEIdle/output/
           retention-days: 7
           if-no-files-found: error

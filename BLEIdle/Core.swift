@@ -9,7 +9,10 @@ import CoreGraphics
 #endif
 
 let q = DispatchQueue.main
-func log(_ s:String){print(s);fflush(stdout)}
+// Dedicated lane owns every iPad UDP socket and the native source, separate
+// from the TCP/Bonjour/control queue. Its mutable state never crosses queues.
+let pointerQ = DispatchQueue(label:"local.keybridge.pointer",qos:.userInteractive)
+func log(_ s:String){print("\(Date()) \(s)");fflush(stdout)}
 func random(_ n:Int)->Data {var d=Data(count:n);precondition(d.withUnsafeMutableBytes{SecRandomCopyBytes(kSecRandomDefault,n,$0.baseAddress!)}==errSecSuccess);return d}
 func be(_ n:UInt64)->Data {var t=n.bigEndian;return withUnsafeBytes(of:&t){Data($0)}}
 func num(_ d:Data)->UInt64 {d.reduce(0){($0<<8)|UInt64($1)}}
@@ -26,12 +29,21 @@ func listener(_ p:UInt16?,_ isUDP:Bool,_ peer:Bool=false,_ host:String?=nil)thro
     return try NWListener(using:x)
 }
 
-final class Framed {
+protocol FrameChannel: AnyObject{
+    var onFrame:((Data)->Void)?{get set}
+    var onReady:(()->Void)?{get set}
+    var onClose:(()->Void)?{get set}
+    var closed:Bool{get}
+    func start()
+    func send(_ d:Data)
+    func close()
+}
+final class Framed:FrameChannel {
     let c:NWConnection
     var onFrame:((Data)->Void)?,onReady:(()->Void)?,onClose:(()->Void)?
     var closed=false,queued=0,isReady=false
-    let requireAWDL:Bool
-    init(_ c:NWConnection,awdl:Bool=false){self.c=c;requireAWDL=awdl}
+    let requireAWDL:Bool,owner:DispatchQueue
+    init(_ c:NWConnection,awdl:Bool=false,owner:DispatchQueue=q){self.c=c;requireAWDL=awdl;self.owner=owner}
     func start(){
         c.stateUpdateHandler={[weak self] s in guard let x=self,!x.closed else{return};switch s{
         case .ready:
@@ -40,8 +52,8 @@ final class Framed {
         case .failed(let e):log("TCP wire failed \(e)");x.close()
         case .cancelled:x.close()
         default:break}}
-        c.start(queue:q)
-        q.asyncAfter(deadline:.now()+8){[weak self] in if let s=self,!s.isReady{s.close()}}
+        c.start(queue:owner)
+        owner.asyncAfter(deadline:.now()+8){[weak self] in if let s=self,!s.isReady{s.close()}}
     }
     func close(){guard !closed else{return};closed=true;c.cancel();let cb=onClose;onClose=nil;onFrame=nil;onReady=nil;cb?()}
     func send(_ d:Data){
@@ -100,9 +112,9 @@ final class Raw {
 final class Datagram {
     let c:NWConnection
     var onData:((Data)->Void)?,onClose:(()->Void)?
-    let requireAWDL:Bool
+    let requireAWDL:Bool, owner:DispatchQueue
     var ready=false,closed=false,queued=0,last=tick()
-    init(_ c:NWConnection,awdl:Bool=false){self.c=c;requireAWDL=awdl}
+    init(_ c:NWConnection,awdl:Bool=false,owner:DispatchQueue=q){self.c=c;requireAWDL=awdl;self.owner=owner}
     func start(){
         c.stateUpdateHandler={[weak self] s in guard let x=self,!x.closed else{return};switch s {
         case .ready:
@@ -110,18 +122,19 @@ final class Datagram {
             x.ready=true;x.read()
         case .failed(_),.cancelled:x.close()
         default:break}}
-        c.start(queue:q)
-        q.asyncAfter(deadline:.now()+6){[weak self] in if let x=self,!x.ready{x.close()}}
+        c.start(queue:owner)
+        owner.asyncAfter(deadline:.now()+6){[weak self] in if let x=self,!x.ready{x.close()}}
     }
     func read(){guard !closed else{return};c.receiveMessage{[weak self] d,_,_,e in
         guard let x=self,!x.closed else{return};if e != nil{x.close();return}
         if let d=d,!d.isEmpty,d.count<=2048{x.last=tick();x.onData?(d)}
         x.read()
     }}
-    func send(_ d:Data){
+    var canSend:Bool{ready && !closed && queued<2}
+    @discardableResult func send(_ d:Data)->Bool{
         // Never accumulate a queue of obsolete pointer positions.
-        guard ready,!closed,d.count<=2048,queued<2 else{return}
-        queued+=1;c.send(content:d,completion:.contentProcessed{[weak self] e in guard let x=self else{return};x.queued-=1;if e != nil{x.close()}})
+        guard canSend,d.count<=2048 else{return false}
+        queued+=1;c.send(content:d,completion:.contentProcessed{[weak self] e in guard let x=self else{return};x.queued-=1;if e != nil{x.close()}});return true
     }
     func close(){guard !closed else{return};closed=true;c.cancel();let cb=onClose;onClose=nil;onData=nil;cb?()}
 }
@@ -129,13 +142,13 @@ final class Datagram {
 let helloTag=Data("KB-AWDL-1".utf8)
 enum Fault:Error {case invalid}
 final class Secure {
-    let wire:Framed,master:SymmetricKey,guest:Bool
+    let wire:FrameChannel,master:SymmetricKey,guest:Bool
     var state=0,cn=Data(),sn=Data(),id=Data(),session:SymmetricKey?
     var tx:UInt64=0,rx:UInt64=0,utx:UInt64=0,urx:UInt64=0,last=tick()
     var ready:Bool {state==3 && !wire.closed}
     var onMessage:((UInt8,UInt64,Data)->Void)?,onReady:(()->Void)?,onClose:(()->Void)?
     var timer:DispatchSourceTimer?
-    init(_ w:Framed,_ k:SymmetricKey,_ guest:Bool){wire=w;master=k;self.guest=guest}
+    init(_ w:FrameChannel,_ k:SymmetricKey,_ guest:Bool){wire=w;master=k;self.guest=guest}
     func proof(_ marker:UInt8)->Data {Data(HMAC<SHA256>.authenticationCode(for:helloTag+Data([marker])+cn+sn,using:master))}
     func derive(){
         id=Data(SHA256.hash(data:helloTag+cn+sn))
@@ -231,7 +244,30 @@ struct Ports {
     static var testRelay:Ports {var p=Ports();p.relayGuestTCP=19865;p.relayGuestUDP=19868;p.relayMacTCP=19875;p.relayMacUDP=19878;p.test=true;return p}
 }
 
-let nativeMagic=Data("KBN1".utf8),nativeRawMagic=Data("KBP1".utf8)
+let nativeMagic=Data("KBN1".utf8),nativeRawMagic=Data("KBP1".utf8),nativeFastMagic=Data("KBP2".utf8)
+func monotonicNS()->UInt64{var t=timespec();clock_gettime(CLOCK_MONOTONIC,&t);return UInt64(t.tv_sec)*1000000000+UInt64(t.tv_nsec)}
+struct PointerTiming {
+    var count=0,early=0,legacy=0,source20=0,source100=0,received20=0,received100=0,queue20=0,coalesced=0,congested=0
+    var lastSource:UInt64=0,lastReceive:UInt64=0,sourceMax=0.0,receiveMax=0.0,queueMax=0.0,window=tick()
+    mutating func note(_ capture:UInt64?,_ source:UInt64,_ now:UInt64){
+        count+=1;if source==1{early+=1};if capture==nil{legacy+=1}
+        // Longer idle periods are not interpreted as movement stalls.
+        if lastReceive>0,now>=lastReceive{let d=Double(now-lastReceive)/1e6;if d<=1000{if d>20{received20+=1};if d>100{received100+=1};receiveMax=max(receiveMax,d)}}
+        lastReceive=now
+        if let cap=capture,cap<=now{
+            let delay=Double(now-cap)/1e6;queueMax=max(queueMax,delay);if delay>20{queue20+=1}
+            if lastSource>0,cap>=lastSource{let d=Double(cap-lastSource)/1e6;if d<=1000{if d>20{source20+=1};if d>100{source100+=1};sourceMax=max(sourceMax,d)}}
+            lastSource=cap
+        }
+    }
+    mutating func report(force:Bool=false){
+        guard force || tick()-window>=15 else{return}
+        if count>0{
+            log(String(format:"Pointer timing count=%d early=%d legacy=%d source>20=%d source>100=%d sourceMax=%.1fms raw>20=%d raw>100=%d rawMax=%.1fms queue>20=%d queueMax=%.1fms coalesced=%d congestion=%d",count,early,legacy,source20,source100,sourceMax,received20,received100,receiveMax,queue20,queueMax,coalesced,congested))
+        }
+        self=PointerTiming()
+    }
+}
 func nativeHMAC(_ key:SymmetricKey,_ d:Data)->Data{Data(HMAC<SHA256>.authenticationCode(for:d,using:key))}
 func nativeHex(_ d:Data)->String{d.map{String(format:"%02x",$0)}.joined()}
 func nativeKey(_ path:String)->SymmetricKey?{guard let d=try? Data(contentsOf:URL(fileURLWithPath:path)),d.count==32 else{return nil};return SymmetricKey(data:d)}
@@ -245,6 +281,27 @@ func nativeControl(_ d:Data)->(String,Double)?{
 final class MuxCrypto {
     let key:SymmetricKey,nonce:Data,challenge:Data,toHost:Bool
     var tx:UInt64=0,rx:UInt64=0
+    var pointTx:UInt32=0,pointRx:UInt32=0
+    lazy var pointKey=HKDF<SHA256>.deriveKey(inputKeyMaterial:key,salt:nonce+challenge,info:Data("KB BLE compact AES-GCM v1".utf8),outputByteCount:32)
+    lazy var pointPrefix=Data(nativeHMAC(pointKey,Data("nonce".utf8)).prefix(8))
+    func sealPoint(_ sid:String,_ x:Int,_ y:Int)->Data?{
+        guard !toHost,pointTx<UInt32.max,x>=0,x<=1000000,y>=0,y<=1000000 else{return nil}
+        pointTx+=1
+        let n=Data(be(UInt64(pointTx)).suffix(4)),h=Data([0x55])+n
+        func packed(_ v:Int)->Data{Data(be(UInt64((Double(v)*65535/1000000).rounded())).suffix(2))}
+        guard let iv=try? AES.GCM.Nonce(data:pointPrefix+n),
+              let box=try? AES.GCM.seal(packed(x)+packed(y),using:pointKey,nonce:iv,authenticating:Data(sid.utf8)+h) else{return nil}
+        return h+box.ciphertext+box.tag
+    }
+    func openPoint(_ d:Data,_ sid:String)->(Int,Int)?{
+        guard toHost,d.count==25,d.first==0x55 else{return nil}
+        let n=Data(d.dropFirst().prefix(4)),v=UInt32(num(n)),h=Data(d.prefix(5))
+        guard v>pointRx,let iv=try? AES.GCM.Nonce(data:pointPrefix+n),
+              let box=try? AES.GCM.SealedBox(nonce:iv,ciphertext:Data(d.dropFirst(5).prefix(4)),tag:Data(d.suffix(16))),
+              let p=try? AES.GCM.open(box,using:pointKey,authenticating:Data(sid.utf8)+h),p.count==4 else{return nil}
+        pointRx=v
+        return (Int((Double(num(Data(p.prefix(2))))*1000000/65535).rounded()),Int((Double(num(Data(p.suffix(2))))*1000000/65535).rounded()))
+    }
     init(_ k:SymmetricKey,_ n:Data,_ c:Data,_ toHost:Bool){key=k;nonce=n;challenge=c;self.toHost=toHost}
     func seal(_ plain:Data)->Data?{
         tx+=1;let h=nativeMagic+Data([toHost ? 3:4])+be(tx)
@@ -259,51 +316,91 @@ final class MuxCrypto {
 }
 final class NativeHostMux{
     let key:SymmetricKey,test:Bool
-    var output:((Data)->Void)?
+    var output:((Data)->Bool)?,controlOutput:((Data)->Bool)?,canOutput:(()->Bool)?
+    var onAuthenticatedControl:((Bool)->Void)?
+    var pending:Data?,pendingAt=0.0,flushScheduled=false,generation=0,compactOutput=false
+    var timing=PointerTiming()
     var listenerRaw:NWListener?,rawPeer:Datagram?,cipher:MuxCrypto?
     var nonce=Data(),challenge=Data(),sid="",area=0.6,lastControl=0.0,active=false
     let activePath="/var/mobile/Library/Application Support/KeyBridgeNative/active"
+    let fastPath="/var/mobile/Library/Application Support/KeyBridgeNative/fast-v13"
     init(_ key:SymmetricKey,_ test:Bool){self.key=key;self.test=test}
     func setActive(_ v:Bool){
         guard active != v else{return};active=v
+        if !v{pending=nil;generation+=1;flushScheduled=false;timing.report(force:true)}
         if !test{if v{_ = FileManager.default.createFile(atPath:activePath,contents:Data(),attributes:[.posixPermissions:0o600])}else{try? FileManager.default.removeItem(atPath:activePath)}}
     }
     func start()throws{
-        if !test{try? FileManager.default.removeItem(atPath:activePath)}
+        if !test{
+            try? FileManager.default.removeItem(atPath:activePath)
+            _ = FileManager.default.createFile(atPath:fastPath,contents:Data(),attributes:[.posixPermissions:0o644])
+        }
         let l=try listener(test ? 19978:18878,true,false,"127.0.0.1");listenerRaw=l
         l.newConnectionHandler={[weak self] n in self?.accept(n)}
         l.stateUpdateHandler={[weak self] state in switch state{
         case .ready:log("Unified native capture listener ready")
         case .failed(let e):self?.reset();log("Native capture unavailable; existing AWDL remains: \(e)")
         default:break}}
-        l.start(queue:q)
+        l.start(queue:pointerQ)
     }
     func reset(){cipher=nil;sid="";setActive(false)}
-    func maintain(){if active && tick()-lastControl>2{sid="";setActive(false)}}
+    func maintain(){if active && tick()-lastControl>2{sid="";setActive(false)};timing.report()}
     func input(_ d:Data){
         if d.count==21,d.prefix(5)==nativeMagic+Data([1]){
             let n=Data(d.suffix(16))
             if cipher==nil || n != nonce{nonce=n;challenge=random(16);cipher=MuxCrypto(key,nonce,challenge,false);sid="";setActive(false)}
-            let h=nativeMagic+Data([2])+nonce+challenge;output?(h+nativeHMAC(key,h));return
+            let h=nativeMagic+Data([2])+nonce+challenge;(controlOutput ?? output)?(h+nativeHMAC(key,h));return
         }
         guard let c=cipher,let data=c.open(d) else{return}
-        if data==Data("OFF".utf8){sid="";setActive(false)}
-        else if let v=nativeControl(data){sid=v.0;area=v.1;lastControl=tick();setActive(true)}
+        if data==Data("OFF".utf8){sid="";setActive(false);onAuthenticatedControl?(false)}
+        else if let v=nativeControl(data){if sid != v.0{pending=nil;generation+=1;flushScheduled=false};sid=v.0;area=v.1;lastControl=tick();setActive(true);onAuthenticatedControl?(true)}
         else{sid="";setActive(false)}
-        if let d=c.seal(Data("ACK".utf8)){output?(d)}
+        if let d=c.seal(Data("ACK".utf8)){(controlOutput ?? output)?(d)}
     }
     func accept(_ n:NWConnection){
-        rawPeer?.close();let u=Datagram(n);rawPeer=u
+        rawPeer?.close();let u=Datagram(n,owner:pointerQ);rawPeer=u
         u.onData={[weak self,weak u] d in if let x=self,x.rawPeer===u{x.raw(d)}}
         u.onClose={[weak self,weak u] in if let x=self,x.rawPeer===u{x.rawPeer=nil}}
         u.start()
     }
+    func scheduleFlush(_ delay:Double){
+        guard !flushScheduled else{return}
+        flushScheduled=true;let g=generation
+        pointerQ.asyncAfter(deadline:.now()+delay){[weak self] in
+            guard let x=self,x.generation==g else{return}
+            x.flushScheduled=false;x.flush()
+        }
+    }
+    func flush(){
+        guard active,tick()-lastControl<2,let c=cipher,let plain=pending else{pending=nil;return}
+        // Keep only the newest absolute position during a short send stall.
+        // Never replay a long queue of outdated mouse positions.
+        guard tick()-pendingAt<0.5 else{pending=nil;return}
+        guard canOutput?()==true else{timing.congested+=1;scheduleFlush(0.004);return}
+        pending=nil
+        let packet:Data?
+        if compactOutput,let v=String(data:plain,encoding:.utf8){
+            let f=v.split(separator:"|");if f.count==3,let x=Int(f[1]),let y=Int(f[2]){packet=c.sealPoint(String(f[0]),x,y)}else{packet=nil}
+        }else{packet=c.seal(plain)}
+        if let b=packet,output?(b) != true{
+            pending=plain;timing.congested+=1;scheduleFlush(0.004)
+        }
+    }
     func raw(_ d:Data){
-        guard active,tick()-lastControl<2,let c=cipher,d.count==12,d.prefix(4)==nativeRawMagic else{return}
-        let x=num(Data(d.dropFirst(4).prefix(4))),y=num(Data(d.suffix(4)))
+        guard active,tick()-lastControl<2,cipher != nil else{return}
+        let fast=d.count==28 && d.prefix(4)==nativeFastMagic
+        guard fast || (d.count==12 && d.prefix(4)==nativeRawMagic) else{return}
+        let x=num(Data(d.dropFirst(4).prefix(4))),y=num(Data(d.dropFirst(8).prefix(4)))
         guard x<=1000000,y<=1000000 else{return}
+        let now=monotonicNS()
+        let capture:UInt64?=fast ? num(Data(d.dropFirst(12).prefix(8))):nil
+        let source=fast ? num(Data(d.suffix(4))):0
+        timing.note(capture,source,now)
         func mapped(_ v:UInt64)->Int{Int((max(0,min(1,(Double(v)/1000000-(1-area)/2)/area))*1000000).rounded())}
-        if let b=c.seal(Data("\(sid)|\(mapped(x))|\(mapped(y))".utf8)){output?(b)}
+        if pending != nil{timing.coalesced+=1}
+        pending=Data("\(sid)|\(mapped(x))|\(mapped(y))".utf8);pendingAt=tick()
+        // Compress belated local bursts in a 2ms window; live input is sent immediately.
+        if let cap=capture,cap<=now,now-cap>25_000_000{scheduleFlush(0.002)}else{flush()}
     }
 }
 final class NativeMacMux{
@@ -381,8 +478,17 @@ final class NativeMacMux{
             if let d=c.seal(Data(v.utf8)){output?(d)}
         }else{output?(nativeMagic+Data([1])+nonce)}
     }
+    func deliverPoint(_ x:Int,_ y:Int){
+        guard tick()-lastLocal<1.1,!sid.isEmpty else{return}
+        sequence+=1;let kind=postDirect(x,y) ? "KBH2":"KBH1";let body="\(kind)|\(sid)|\(sequence)|\(x)|\(y)"
+        toReceiver?.send(Data((body+"|"+nativeHex(nativeHMAC(token,Data(body.utf8)))).utf8))
+    }
     func input(_ d:Data){
         guard activePath else{return}
+        if d.first==0x55,d.count==25,let c=cipher,tick()-lastLocal<1.1,!sid.isEmpty,
+           let (x,y)=c.openPoint(d,sid){
+            lastReply=tick();deliverPoint(x,y);return
+        }
         if cipher==nil,d.count==69,d.prefix(5)==nativeMagic+Data([2]),Data(d.dropFirst(5).prefix(16))==nonce{
             let h=Data(d.prefix(37)),c=Data(h.suffix(16))
             guard HMAC<SHA256>.isValidAuthenticationCode(Data(d.suffix(32)),authenticating:h,using:key) else{return}
@@ -393,21 +499,50 @@ final class NativeMacMux{
         guard tick()-lastLocal<1.1,!sid.isEmpty,let s=String(data:data,encoding:.utf8) else{return}
         let f=s.split(separator:"|",omittingEmptySubsequences:false)
         guard f.count==3,f[0]==sid,let x=Int(f[1]),let y=Int(f[2]),x>=0,x<=1000000,y>=0,y<=1000000 else{return}
-        sequence+=1;let kind=postDirect(x,y) ? "KBH2":"KBH1";let body="\(kind)|\(sid)|\(sequence)|\(x)|\(y)"
-        toReceiver?.send(Data((body+"|"+nativeHex(nativeHMAC(token,Data(body.utf8)))).utf8))
+        deliverPoint(x,y)
+    }
+}
+
+final class RelayDatagrams {
+    let p:Ports,nativePair:SymmetricKey?
+    var up:[Bool:Datagram]=[:],nativeHost:NativeHostMux?,timer:DispatchSourceTimer?
+    init(_ p:Ports,_ pair:SymmetricKey?){self.p=p;nativePair=pair}
+    func start(){
+        if let k=nativePair{do{
+            let h=NativeHostMux(k,p.test)
+            h.canOutput={[weak self] in self?.up[true]?.canSend ?? false}
+            h.output={[weak self] d in self?.up[true]?.send(d) ?? false}
+            try h.start();nativeHost=h
+        }catch{log("Native side unavailable; existing relay remains: \(error)")}}
+        let t=DispatchSource.makeTimerSource(queue:pointerQ);timer=t;t.schedule(deadline:.now()+1,repeating:1)
+        t.setEventHandler{[weak self] in guard let x=self else{return};x.nativeHost?.maintain();for d in Array(x.up.values){if tick()-d.last>8{d.close()}}};t.resume()
+        log("Dedicated high-priority iPad UDP lane ready")
+    }
+    func resetAll(){
+        nativeHost?.reset();let old=up;up.removeAll();for d in old.values{d.close()}
+    }
+    func accept(_ c:NWConnection,_ mac:Bool){
+        if let old=up[mac],tick()-old.last<3{c.cancel();return}
+        up[mac]?.close();if mac{nativeHost?.reset()}
+        let u=Datagram(c,awdl:mac && !p.test,owner:pointerQ);up[mac]=u
+        u.onData={[weak self,weak u] d in guard let x=self,x.up[mac]===u else{return}
+            if d.prefix(4)==nativeMagic{if mac{x.nativeHost?.input(d)};return}
+            if d != Data([0]) {x.up[!mac]?.send(d)}
+        }
+        u.onClose={[weak self,weak u] in if let x=self,x.up[mac]===u{x.up.removeValue(forKey:mac);if mac{x.nativeHost?.reset()}}}
+        u.start()
     }
 }
 
 final class Relay {
     let p:Ports
     let service="KBBridge-"+UUID().uuidString.lowercased()
-    var listeners:[Int:NWListener]=[:],retryCounts:[Int:Int]=[:],peers:[Bool:Framed]=[:],up:[Bool:Datagram]=[:],pending:[Bool:Data]=[:]
-    var recoveryTest:DispatchSourceSignal?
-    var timer:DispatchSourceTimer?
-    var nativeHost:NativeHostMux?
-    let nativePair:SymmetricKey?
-    init(_ p:Ports,_ pair:SymmetricKey?=nil){self.p=p;nativePair=pair}
+    var listeners:[Int:NWListener]=[:],retryCounts:[Int:Int]=[:],peers:[Bool:Framed]=[:],pending:[Bool:Data]=[:]
+    var recoveryTest:DispatchSourceSignal?,stallTest:DispatchSourceSignal?
+    let datagrams:RelayDatagrams
+    init(_ p:Ports,_ pair:SymmetricKey?=nil){self.p=p;datagrams=RelayDatagrams(p,pair)}
     func start() throws {
+        pointerQ.sync{datagrams.start()}
         for i in 0..<4{startListener(i)}
         if p.test {
             signal(SIGUSR1,SIG_IGN)
@@ -416,12 +551,13 @@ final class Relay {
                 guard let x=self,let l=x.listeners[2] else{return}
                 x.recoverListener(2,l,"synthetic listener failure")
             };t.resume()
+            #if os(macOS)
+            signal(SIGUSR2,SIG_IGN)
+            let st=DispatchSource.makeSignalSource(signal:SIGUSR2,queue:q);stallTest=st
+            st.setEventHandler{log("Synthetic TCP-lane stall started");Thread.sleep(forTimeInterval:0.45);log("Synthetic TCP-lane stall ended")};st.resume()
+            #endif
         }
-        if let k=nativePair{do{let h=NativeHostMux(k,p.test);h.output={[weak self] d in self?.up[true]?.send(d)};try h.start();nativeHost=h}catch{log("Native side unavailable; existing relay remains: \(error)")}}
-        let t=DispatchSource.makeTimerSource(queue:q);timer=t;t.schedule(deadline:.now()+1,repeating:1)
-        t.setEventHandler{[weak self] in guard let x=self else{return};x.nativeHost?.maintain();for d in Array(x.up.values){if tick()-d.last>8{d.close()}}};t.resume()
     }
-    // An NWListener's Bonjour registration may fail independently of established TCP/UDP connections.
     // Recover only that listening socket, retaining accepted peers and the native authentication state.
     func label(_ i:Int)->String{"iPad "+(i>=2 ? "AWDL":"VM")+" "+(i%2==1 ? "UDP":"TCP")}
     func retryListener(_ i:Int){
@@ -455,7 +591,7 @@ final class Relay {
             }
             l.newConnectionHandler={[weak self,weak l] c in
                 guard let x=self,let l=l,x.listeners[i]===l else{c.cancel();return}
-                if datagram{x.acceptUDP(c,mac)}else{x.acceptTCP(c,mac)}
+                if datagram{let lane=x.datagrams;pointerQ.async{lane.accept(c,mac)}}else{x.acceptTCP(c,mac)}
             }
             l.start(queue:q)
         }catch{log("\(label(i)) listener creation failed: \(error); retrying");retryListener(i)}
@@ -470,22 +606,11 @@ final class Relay {
             else{w?.close()}
         }
         w.onClose={[weak self,weak w] in guard let x=self,x.peers[mac]===w else{return}
-            x.peers.removeValue(forKey:mac);x.pending.removeAll();x.nativeHost?.reset();let old=x.up;x.up.removeAll();for d in old.values{d.close()}
+            x.peers.removeValue(forKey:mac);x.pending.removeAll();let lane=x.datagrams;pointerQ.async{lane.resetAll()}
             if let other=x.peers.removeValue(forKey:!mac){other.close()}
         }
         w.start()
         if let d=pending.removeValue(forKey:!mac){w.send(d)}
-    }
-    func acceptUDP(_ c:NWConnection,_ mac:Bool){
-        if let old=up[mac],tick()-old.last<3{c.cancel();return}
-        up[mac]?.close();if mac{nativeHost?.reset()}
-        let u=Datagram(c,awdl:mac && !p.test);up[mac]=u
-        u.onData={[weak self,weak u] d in guard let x=self,x.up[mac]===u else{return}
-            if d.prefix(4)==nativeMagic{if mac{x.nativeHost?.input(d)};return}
-            if d != Data([0]) {x.up[!mac]?.send(d)}
-        }
-        u.onClose={[weak self,weak u] in if let x=self,x.up[mac]===u{x.up.removeValue(forKey:mac);if mac{x.nativeHost?.reset()}}}
-        u.start()
     }
 }
 
@@ -582,31 +707,3 @@ final class Endpoint {
     }
 }
 
-@main struct Main {
-    static func main(){
-        let a=Array(CommandLine.arguments.dropFirst())
-        do{
-            if a==["--version"]{log("KeyBridge Mac direct pointer relay 1.2");return}
-            if a.first=="--relay" || a.first=="--relay-test" {
-                let test=a.first=="--relay-test";let kp=a.count>1 ? a[1] : "/usr/local/share/keybridge-native/key.bin"
-                let r=Relay(test ? .testRelay : Ports(),nativeKey(kp));try r.start();withExtendedLifetime(r){dispatchMain()}
-            }
-            #if os(macOS)
-            guard a.count>=2,["--mac","--guest","--mac-test","--guest-test"].contains(a[0]) else{throw Fault.invalid}
-            let guest=a[0].hasPrefix("--guest")
-            let test=a[0].hasSuffix("-test")
-            let secret=try String(contentsOfFile:a[1],encoding:.utf8).trimmingCharacters(in:.whitespacesAndNewlines)
-            guard secret.count==48,secret.allSatisfy({"0123456789abcdefABCDEF".contains($0)}) else{throw Fault.invalid}
-            let k=SymmetricKey(data:Data(SHA256.hash(data:Data(("KeyBridgeAWDL1:"+secret.lowercased()).utf8))))
-            var p=test ? Ports.testRelay : Ports()
-            if test{p.localTCP=guest ? 19775:19765;p.localUDP=guest ? 19778:19768}
-            let ip=guest ? (a.count>2 ? a[2]:(test ? "127.0.0.1":"192.168.64.1")):"127.0.0.1"
-            let kp=test && a.count>2 && !guest ? a[2] : NSHomeDirectory()+"/Library/Application Support/KeyBridge-Native/native-key.bin"
-            let pair=guest ? nil:nativeKey(kp)
-            let e=Endpoint(guest,p,ip,k,pair,SymmetricKey(data:Data(secret.utf8)));try e.start();withExtendedLifetime(e){dispatchMain()}
-            #else
-            throw Fault.invalid
-            #endif
-        }catch{log("AWDL service startup failed: \(error)");exit(1)}
-    }
-}

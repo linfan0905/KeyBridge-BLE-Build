@@ -17,6 +17,7 @@ final class IPadBLEBridge{
     let capture:NativeHostMux
     var guestListener:NWListener?,udpListener:NWListener?,guest:Framed?,guestUDP:Datagram?
     var hostReady=false,latestFallback:Data?,lastFallback=0.0
+    var idleRefresh=IdleBLERefresh()
     var timer:DispatchSourceTimer?
     init(_ k:SymmetricKey){key=k;central=DaemonRadio(k);capture=NativeHostMux(k,false)}
     func start()throws{
@@ -25,10 +26,11 @@ final class IPadBLEBridge{
             capture.canOutput={[weak self] in self?.central.fastReady ?? false}
             capture.output={[weak self] d in self?.central.fastSend(d) ?? false}
             capture.controlOutput={[weak self] d in self?.central.send(3,d) ?? false}
+            capture.onAuthenticatedControl={[weak self] active in self?.idleRefresh.observe(active,tick())}
             try capture.start()
             central.onUp={[weak self] in q.async{self?.hostReady=true}}
             central.onDown={[weak self] in
-                self?.capture.reset()
+                self?.capture.reset();self?.idleRefresh.transportDown();self?.latestFallback=nil
                 q.async{guard let x=self else{return};x.hostReady=false;x.guest?.close();x.guestUDP?.close()}
             }
             central.onData={[weak self] k,d in
@@ -42,6 +44,7 @@ final class IPadBLEBridge{
             let t=DispatchSource.makeTimerSource(queue:pointerQ);timer=t
             t.schedule(deadline:.now(),repeating:.milliseconds(40));t.setEventHandler{[weak self] in
                 guard let x=self else{return};x.capture.maintain()
+                if !x.capture.active,x.idleRefresh.take(tick(),x.central.ready){x.central.refreshIdleLink();return}
                 if let d=x.latestFallback,x.central.ready{
                     // Native mouse movement uses a separate ATT write command.
                     // Forward only a fresh guest fallback sample per 40ms.
@@ -181,7 +184,7 @@ final class MacBLEBridge {
 @main struct Main{
     static func main(){
         let args=Array(CommandLine.arguments.dropFirst())
-        if args==["--version"]{print("KeyBridge Direct BLE 1.1");return}
+        if args==["--version"]{print("KeyBridge Direct BLE iPad 1.2 idle refresh");return}
         #if os(iOS)
         if args.first=="--relay"{
             guard let k=nativeKey("/usr/local/share/keybridge-native/key.bin") else{log("Existing native pair key unavailable; refusing unpaired connection");exit(78)}

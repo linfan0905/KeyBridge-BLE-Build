@@ -48,6 +48,11 @@ final class DaemonRadio{
         if had{onDown?()}
     }
     func fail(_ reason:String){log(reason);pipe?.close()}
+    func refreshIdleLink(){
+        guard ready,let w=pipe,!w.closed else{return}
+        log("BLE remote session ended; refreshing only KeyBridge Bluetooth connection")
+        w.send(Data([0x18]))
+    }
     func receive(_ data:Data){
         guard let type=data.first else{return}
         let body=Data(data.dropFirst())
@@ -84,6 +89,7 @@ final class RadioApp:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate{
     var pipe:Framed?,udpListener:NWListener?,udpPeer:Datagram?
     var pending=Data(),writing=false,subscribed=false,reportedBusy=false,started=tick(),nextScan=tick(),timer:DispatchSourceTimer?
     var latestNative:(Data,UInt64)?,latestGuest:(Data,UInt64)?
+    var refreshing:UUID?
     var status:((String)->Void)?
     override init(){super.init()}
     func start(){
@@ -104,7 +110,7 @@ final class RadioApp:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate{
         if pipe==nil{connectLocal()}
         guard let m=manager,m.state == .poweredOn,pipe?.isReady==true else{return}
         if peer==nil && tick()>=nextScan && !m.isScanning{scan()}
-        else if peer != nil && !subscribed && tick()-started>18{fail("蓝牙连接超时，自动重试")}
+        else if peer != nil && refreshing==nil && !subscribed && tick()-started>18{fail("蓝牙连接超时，自动重试")}
         else{flushFast()}
     }
     func connectLocal(){
@@ -117,9 +123,10 @@ final class RadioApp:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate{
                 let bytes=Data(d.dropFirst())
                 if x.pending.count+bytes.count>65536{x.fail("蓝牙控制队列拥塞，自动恢复");return}
                 x.pending.append(bytes);x.flush()
-            }else if d.first==0x13{x.status?("蓝牙已认证 · 原生触控板直连\n可返回 Virtual Mac，无需配对码")}
+            }else if d.first==0x18,d.count==1{x.beginRefresh()}
+            else if d.first==0x13{x.status?("蓝牙已认证 · 原生触控板直连\n可返回 Virtual Mac，无需配对码")}
         }
-        w.onClose={[weak self,weak w] in guard let x=self,x.pipe===w else{return};x.pipe=nil;x.clear()
+        w.onClose={[weak self,weak w] in guard let x=self,x.pipe===w else{return};x.pipe=nil;x.refreshing=nil;x.clear()
             if let p=x.peer{x.manager.cancelPeripheralConnection(p)}
             x.status?("等待本机加密后台，自动重连…")
         };w.start()
@@ -129,7 +136,7 @@ final class RadioApp:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate{
     func scan(){guard manager.state == .poweredOn,peer==nil,pipe?.isReady==true else{return};manager.scanForPeripherals(withServices:[bleService],options:nil);status?("正在搜索实体Mac蓝牙…")}
     func centralManagerDidUpdateState(_ c:CBCentralManager){
         if c.state == .poweredOn{maintain()}
-        else{clear();peer=nil;sendLocal(0x11);status?(c.state == .unauthorized ? "请允许此App的蓝牙权限":"等待蓝牙开启")}
+        else{refreshing=nil;clear();peer=nil;sendLocal(0x11);status?(c.state == .unauthorized ? "请允许此App的蓝牙权限":"等待蓝牙开启")}
     }
     func centralManager(_ c:CBCentralManager,didDiscover p:CBPeripheral,advertisementData:[String:Any],rssi:NSNumber){
         guard peer==nil,pipe?.isReady==true else{return};c.stopScan();peer=p;p.delegate=self;started=tick();c.connect(p,options:nil)
@@ -137,7 +144,36 @@ final class RadioApp:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate{
     func centralManager(_ c:CBCentralManager,didConnect p:CBPeripheral){guard p==peer else{c.cancelPeripheralConnection(p);return};p.discoverServices([bleService])}
     func centralManager(_ c:CBCentralManager,didFailToConnect p:CBPeripheral,error:Error?){down(p)}
     func centralManager(_ c:CBCentralManager,didDisconnectPeripheral p:CBPeripheral,error:Error?){down(p)}
-    func down(_ p:CBPeripheral){guard p==peer else{return};peer=nil;clear();sendLocal(0x11);nextScan=tick()+1;status?("蓝牙短暂断开，自动重连…")}
+    func beginRefresh(){
+        guard refreshing==nil,subscribed,manager.state == .poweredOn,let p=peer else{return}
+        refreshing=p.identifier
+        subscribed=false;pending.removeAll();latestNative=nil;latestGuest=nil
+        sendLocal(0x11)
+        status?("已退出远程控制，自动刷新专用蓝牙…")
+        // Explicitly unsubscribe first, releasing the Mac-side cryptographic
+        // session before requesting the central's local disconnection.
+        if let n=notify,n.isNotifying{p.setNotifyValue(false,for:n)}
+        else{manager.cancelPeripheralConnection(p)}
+        pointerQ.asyncAfter(deadline:.now()+1){[weak self,weak p] in
+            guard let x=self,let p=p,x.peer==p,x.refreshing==p.identifier else{return}
+            x.manager.cancelPeripheralConnection(p)
+        }
+    }
+    func down(_ p:CBPeripheral){
+        guard p==peer else{return}
+        let planned=refreshing==p.identifier;refreshing=nil;peer=nil;clear();sendLocal(0x11)
+        nextScan=tick()+(planned ? 2:1)
+        status?("蓝牙短暂断开，自动重连…")
+        if planned{
+            // First reconnect the known peripheral (no scanning or code).
+            // Ordinary scanning remains the fallback if it is unavailable.
+            pointerQ.asyncAfter(deadline:.now()+0.45){[weak self] in
+                guard let x=self,x.peer==nil,x.manager.state == .poweredOn,x.pipe?.isReady==true else{return}
+                x.manager.stopScan();x.peer=p;p.delegate=x;x.started=tick()
+                x.manager.connect(p,options:nil)
+            }
+        }
+    }
     func fail(_ reason:String){status?(reason);if let p=peer{manager.cancelPeripheralConnection(p)}else{clear();sendLocal(0x11)}}
     func peripheral(_ p:CBPeripheral,didDiscoverServices error:Error?){
         guard p==peer,error==nil,let s=p.services?.first(where:{$0.uuid==bleService}) else{fail("蓝牙服务未找到");return}
@@ -149,12 +185,14 @@ final class RadioApp:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate{
         control=w;notify=n;fast=f;p.setNotifyValue(true,for:n)
     }
     func peripheral(_ p:CBPeripheral,didUpdateNotificationStateFor c:CBCharacteristic,error:Error?){
+        if p==peer,c.uuid==bleNotify,refreshing==p.identifier{manager.cancelPeripheralConnection(p);return}
         guard p==peer,c.uuid==bleNotify,error==nil,c.isNotifying else{fail("蓝牙订阅失败");return}
         subscribed=true;status?("蓝牙链路已建立，正在验证旧配对…")
         let mtu=min(65535,p.maximumWriteValueLength(for:.withoutResponse))
         sendLocal(0x10,Data(be(UInt64(mtu)).suffix(2)))
     }
     func peripheral(_ p:CBPeripheral,didUpdateValueFor c:CBCharacteristic,error:Error?){
+        if refreshing==p.identifier{return}
         guard p==peer,c.uuid==bleNotify,error==nil,let d=c.value else{fail("蓝牙通知异常");return}
         sendLocal(2,d)
         // Notifications wake an authorized bluetooth-central background app;
@@ -171,7 +209,7 @@ final class RadioApp:NSObject,CBCentralManagerDelegate,CBPeripheralDelegate{
         let d=Data(pending.prefix(n));pending.removeFirst(n);writing=true;busyState();p.writeValue(d,for:w,type:.withResponse)
     }
     func peripheral(_ p:CBPeripheral,didWriteValueFor c:CBCharacteristic,error:Error?){
-        guard p==peer,c.uuid==bleControl else{return};writing=false
+        guard p==peer,c.uuid==bleControl,refreshing==nil else{return};writing=false
         if error != nil{fail("蓝牙写入异常")}else{flush()}
     }
     func acceptUDP(_ c:NWConnection){
